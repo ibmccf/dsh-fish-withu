@@ -1095,12 +1095,15 @@
 
   async function speakChunk(chunk) {
     const tts = cfg.tts || {}
+    // What the voice reads may differ from what the bubble shows: `speech` keeps the sound markers
+    // ((喷嚏), <#0.4#>) that the plugin strips out of the displayed text.
+    const spoken = chunk.speech || chunk.text
     // Voice volume is its own gain, up to a 2× boost; it is not tied to the click-sound slider.
     const volume = clamp(Number(tts.volume) ?? 0.8, 0, 2)
     if (tts.mode === 'sapi') {
       const id = `s${++idCounter}`
-      const done = waitSpeech(id, Math.max(8000, chunk.text.length * 600))
-      if (!sendHost({ t: 'speak', id, text: chunk.text, voice: tts.voice || '', rate: Number(tts.rate) || 1, volume })) return { seconds: 0 }
+      const done = waitSpeech(id, Math.max(8000, spoken.length * 600))
+      if (!sendHost({ t: 'speak', id, text: spoken, voice: tts.voice || '', rate: Number(tts.rate) || 1, volume })) return { seconds: 0 }
       setTalking(true)
       await done
       setTalking(false)
@@ -1110,7 +1113,7 @@
       setTalking(true)
       try {
         // The clip's real length is what the bubble should stay for, so hand it back to `advance`.
-        const seconds = await playHttpSpeech(chunk.text, volume, chunk.emotion)
+        const seconds = await playHttpSpeech(spoken, volume, chunk.emotion)
         return { seconds: Number(seconds) || 0 }
       } catch (error) {
         report('warn', `tts: ${error && error.message || error}`)

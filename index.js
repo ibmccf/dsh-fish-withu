@@ -12,7 +12,7 @@ import { Config, mergeConfig, readConfig } from './lib/config.js'
 import { ensureHelper, resolveDataDir, runUnzip, startHelper } from './lib/helper.js'
 import { Live2d } from './lib/live2d.js'
 import { createPetServer } from './lib/server.js'
-import { plainText, splitText } from './lib/text.js'
+import { plainText, splitText, stripMarkers } from './lib/text.js'
 
 export const name = 'fish-withu'
 export { Config }
@@ -243,17 +243,19 @@ export function apply(ctx, config) {
     const kept = pieces.slice(0, runtime.snapshot.queueMax)
     const id = ++runtime.says
     const emotion = String(options.emotion ?? '').trim()
-    broadcast('say', {
-      id,
-      interrupt: options.interrupt === true,
-      // A per-line emotion rides with each chunk; absent, the page uses the configured tone.
-      chunks: kept.map((piece, index) => {
-        const chunk = { id: `${id}-${index}`, text: piece }
-        if (emotion) chunk.emotion = emotion
-        return chunk
-      }),
-    })
-    return { id, chunks: kept.length, dropped: pieces.length - kept.length, shown: true }
+    // `text` is what the bubble prints, `speech` is what the voice reads: a line may carry sound
+    // markers ((喷嚏), <#0.4#>) that belong to the voice and must not appear on her chest.
+    const chunks = []
+    for (const [index, piece] of kept.entries()) {
+      const display = stripMarkers(piece)
+      if (!display) continue
+      const chunk = { id: `${id}-${index}`, text: display }
+      if (display !== piece) chunk.speech = piece
+      if (emotion) chunk.emotion = emotion
+      chunks.push(chunk)
+    }
+    broadcast('say', { id, interrupt: options.interrupt === true, chunks })
+    return { id, chunks: chunks.length, dropped: pieces.length - kept.length, shown: chunks.length > 0 }
   }
 
   async function waitForPage() {
