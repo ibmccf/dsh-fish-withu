@@ -747,10 +747,11 @@
     微笑: { ParamMouthForm: 1 },
     抿嘴: { ParamMouthForm: -1 },
     张嘴: { ParamMouthOpenY: 0.9 },
-    // 手
-    竖食指: { Movement3: 1, Movement1: 0, Movement2: 0 },
+    // 手：由动作片段驱动（片段里会抬手臂并切开道具），不靠单独写参数
+    竖食指: { clips: ['竖手指切出来动画', '竖手指切回默认'] },
+    狗尾草: { clips: ['狗尾草切换出来', '狗尾草切回默认手'] },
+    举手: { clips: ['默认手切举手', '举手切默认手'] },
     抚胸: { Movement2: 1, Movement1: 0, Movement3: 0 },
-    狗尾草: { Movement1: 1, Movement2: 0, Movement3: 0 },
     收手: { Movement1: 0, Movement2: 0, Movement3: 0 },
     // 组合
     害羞: { key7: 1, key5: 1, key3: 0, key4: 0, key6: 0 },
@@ -785,17 +786,70 @@
   function runCue(tokens, holdMs) {
     const until = performance.now() + holdMs
     for (const token of tokens) {
-      if (token === '恢复' || token === '收起') { body.entries.clear(); continue }
+      if (token === '恢复' || token === '收起') { stopHands(); body.entries.clear(); continue }
       if (token.startsWith('-')) {
         const preset = BODY_PRESETS[token.slice(1)]
+        if (preset?.clips) { closeHand(token.slice(1)); continue }
         if (preset) setBodyTarget(Object.fromEntries(Object.keys(preset).map(id => [id, 0])), until)
         continue
       }
       const direct = /^([\w.]+)\s*=\s*(-?\d+(?:\.\d+)?)$/.exec(token)
       if (direct) { setBodyTarget({ [direct[1]]: Number(direct[2]) }, until); continue }
       const preset = BODY_PRESETS[token]
-      if (preset) setBodyTarget(preset, until)
+      if (!preset) continue
+      // A hand cue is a motion clip, not a parameter: the clip raises the arm and splits the prop.
+      if (preset.clips) openHand(token, holdMs)
+      else setBodyTarget(preset, until)
     }
+  }
+
+  // ---- hand cues: played as the model's own clips -------------------------
+  // Writing `Movement3` alone does nothing visible on this rig — the arm is animated, so the hand
+  // has to come from the clip that raises it. The raw clips are exposed by the server as a `Clips`
+  // group and found here by file name.
+  const handTimers = new Map()
+
+  function findMotion(name) {
+    const definitions = live2d.model?.internalModel?.motionManager?.definitions || {}
+    for (const [group, entries] of Object.entries(definitions)) {
+      const index = (entries || []).findIndex(entry => String(entry?.File ?? '').includes(name))
+      if (index >= 0) return { group, index }
+    }
+    return null
+  }
+
+  function playClip(name) {
+    const found = findMotion(name)
+    if (!found || !live2d.model?.motion) return false
+    try {
+      live2d.model.motion(found.group, found.index, window.PIXI?.live2d?.MotionPriority?.FORCE ?? 3)
+      return true
+    } catch { return false }
+  }
+
+  /** Raise the hand, then play the closing clip when the hold is over. */
+  function openHand(name, holdMs) {
+    const preset = BODY_PRESETS[name]
+    if (!preset?.clips) return false
+    clearTimeout(handTimers.get(name))
+    if (!playClip(preset.clips[0])) return false
+    handTimers.set(name, setTimeout(() => {
+      handTimers.delete(name)
+      playClip(preset.clips[1])
+    }, Math.max(300, holdMs)))
+    return true
+  }
+
+  function closeHand(name) {
+    const preset = BODY_PRESETS[name]
+    if (!preset?.clips) return
+    clearTimeout(handTimers.get(name))
+    handTimers.delete(name)
+    playClip(preset.clips[1])
+  }
+
+  function stopHands() {
+    for (const name of [...handTimers.keys()]) closeHand(name)
   }
 
   /** Every frame: ease each cue parameter toward its target, then release it once the hold is over. */
@@ -814,6 +868,8 @@
   }
 
   function clearBody() {
+    for (const timer of handTimers.values()) clearTimeout(timer)
+    handTimers.clear()
     body.entries.clear()
   }
 
@@ -1010,7 +1066,11 @@
     const model = live2d.model
     if (!model || !window.PIXI || !window.PIXI.live2d) return false
     const groups = model.internalModel.motionManager.definitions || {}
-    const clips = Object.entries(groups).filter(([group]) => !/^idle$/i.test(group)).flatMap(([group, entries]) => entries.flatMap((clip, index) => /(?:^|\/)idle\.motion3\.json$/i.test(clip?.File ?? '') ? [] : [{ group, index }]))
+    // `Clips` is the raw hand-gesture library for body cues: a click must not play half an arm
+    // motion, so it is skipped here and only the composed scenes take part in the tap gesture.
+    const clips = Object.entries(groups)
+      .filter(([group]) => !/^idle$/i.test(group) && group !== 'Clips')
+      .flatMap(([group, entries]) => entries.flatMap((clip, index) => /(?:^|\/)idle\.motion3\.json$/i.test(clip?.File ?? '') ? [] : [{ group, index }]))
     if (!clips.length) return false
     const choices = clips.length === 1 ? clips : clips.filter(clip => `${clip.group}:${clip.index}` !== live2d.lastClip)
     // Never let the previous gesture bleed into this one: back to the resting pose first.
