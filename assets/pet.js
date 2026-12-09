@@ -305,14 +305,23 @@
     return Math.round(BASE * 2 * clamp(Number(cfg?.scale) || 1, 0.25, 5))
   }
 
-  /** Rendered pet box on screen, in CSS pixels; the model scales with it. */
+  /**
+   * Rendered pet box on screen, in CSS pixels; the model scales with it.
+   *
+   * While a window resize this page asked for is still settling, the *previous* size is kept: the
+   * viewport is briefly neither old nor new, and measuring it there made the box (and the model)
+   * flip between two sizes every frame — the pet twitched and, because a resize re-anchors the
+   * window, drifted across the screen as well.
+   */
   function boxSize() {
+    if (performance.now() < resizeSettleUntil && stableBox > 0) return stableBox
     const desired = desiredBox()
     // Never exceed the window: the host clamps the window to the screen, so a box
     // larger than the viewport would draw her off the edge and clip the clicks.
     const maxWidth = window.innerWidth || desired
     const maxHeight = Math.max(120, (window.innerHeight || desired + 80) - 80)
-    return Math.max(80, Math.min(desired, maxWidth, maxHeight))
+    stableBox = Math.max(80, Math.min(desired, maxWidth, maxHeight))
+    return stableBox
   }
 
   /** Size the pet box to the window and re-fit the model; used on load and on resize. */
@@ -367,6 +376,12 @@
 
   /** Ask the host for a window that fits the configured size; it clamps to the screen. */
   let requested = { w: 0, h: 0 }
+  // Set while a resize written here is still in flight: the window is between two sizes during that
+  // time, and measuring it then is what used to feed the size back into another request, forever.
+  let resizeSettleUntil = 0
+  let stableBox = 0
+  let settleTimer = 0
+
   function requestWindowSize() {
     if (!cfg || !bridge) return
     const box = desiredBox()
@@ -376,7 +391,16 @@
     // Hysteresis: a couple of pixels of rounding must not start a resize loop.
     if (Math.abs(width - requested.w) < 4 && Math.abs(height - requested.h) < 4) return
     requested = { w: width, h: height }
+    resizeSettleUntil = performance.now() + 700
     sendHost({ t: 'resize', w: width, h: height })
+    // One measurement after the host has settled, then the new size is trusted again.
+    clearTimeout(settleTimer)
+    settleTimer = setTimeout(() => {
+      resizeSettleUntil = 0
+      stableBox = 0
+      reportHostInfo()
+      layoutPet()
+    }, 720)
   }
 
   function syncLayout() {
@@ -394,7 +418,13 @@
     })
   }
 
-  window.addEventListener('resize', () => layoutPet())
+  // The only resizes this window can see are the ones asked for above, plus a DPI change when it is
+  // dragged to another monitor; during a settling resize the layout must not run again.
+  window.addEventListener('resize', () => {
+    if (performance.now() < resizeSettleUntil) return
+    stableBox = 0
+    layoutPet()
+  })
 
   // The page measures itself in CSS pixels while the host positions in its own DIPs.
   // `hostView` comes from the host's own report, so this ratio is self-consistent
