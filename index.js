@@ -560,6 +560,36 @@ export function apply(ctx, config) {
   handlers.live2d.coreFile = () => live2d.coreFile()
   handlers.live2d.modelDir = () => live2d.modelDir()
 
+  // ---- in-process API for other DSH plugins -------------------------------
+  //
+  // The game companion (dsh-game-companion) can hand its one-liners to this pet
+  // with `petBackend=fish-withu`. Both plugins live in the same Host process, so
+  // the companion resolves this service instead of talking to the loopback
+  // server, whose per-run token is deliberately not shared with anyone else.
+  // `ctx.get('fishWithU')` returns the object below while this plugin is loaded
+  // and undefined once it unloads.
+  const service = {
+    /** Show text in the bubble; same behaviour as `pet_say` and `/desktop-pet`. */
+    say: (text, options = {}) => say(text, { interrupt: options.interrupt === true }),
+    /** Empty the bubble queue. */
+    clear,
+    /** Current configuration plus window/voice/page state. */
+    status: () => state(),
+    /** Start the pet window if it is not running. */
+    start,
+    show: () => { runtime.helper?.send({ t: 'show' }) },
+    hide: () => { runtime.helper?.send({ t: 'hide' }) },
+    /** Bring the pet's own settings panel up. */
+    async openSettings() {
+      await start()
+      if (runtime.error) throw new Error(runtime.error)
+      await waitForPage()
+      runtime.helper?.send({ t: 'clickthrough', v: false })
+      broadcast('effect', { name: 'open-settings' })
+    },
+  }
+  if (typeof ctx.provide === 'function') ctx.provide('fishWithU', service)
+
   // ---- agent tool and slash command ---------------------------------------
 
   const tool = {
