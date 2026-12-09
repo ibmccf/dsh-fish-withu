@@ -1448,9 +1448,13 @@
     if (text) enqueue({ chunks: [{ id: `local-${++idCounter}`, text }] })
   }
 
-  /** The line she says the moment listening starts: bubble first, then TTS when it is on. */
+  /** The line she says the moment listening starts, by a held press or by her wake word. */
+  function cueText() {
+    return String(cfg?.voice?.cue ?? '').trim()
+  }
+
   function playCue() {
-    const cue = String(cfg?.voice?.cue ?? '').trim()
+    const cue = cueText()
     if (!cue) return
     enqueue({ interrupt: true, chunks: [{ id: `cue-${++idCounter}`, text: cue }] })
   }
@@ -1551,7 +1555,9 @@
       await context.resume()
       const source = context.createMediaStreamSource(stream)
       const node = context.createScriptProcessor(4096, 1, 1)
-      node.onaudioprocess = event => { if (wake.active) wake.chunks.push(new Float32Array(event.inputBuffer.getChannelData(0))) }
+      // Never record her own voice: the cue she answers with ("我在听，你说吧") would otherwise be
+      // transcribed and end up in the sentence sent to the conversation.
+      node.onaudioprocess = event => { if (wake.active && !talking) wake.chunks.push(new Float32Array(event.inputBuffer.getChannelData(0))) }
       source.connect(node)
       node.connect(context.destination)
       wake.active = true
@@ -1607,10 +1613,13 @@
       const stripped = text.split(phrase).join('').trim()
       if (!wake.collectUntil) {
         if (!text.includes(phrase)) return
-        // Heard her name: announce it and keep collecting what comes next.
+        // Heard her name: answer out loud, the same way a held press does, and keep collecting what
+        // comes next. The cue takes a couple of seconds of the window, so it is added back on top.
         wake.parts = stripped ? [stripped] : []
-        wake.collectUntil = Date.now() + 6000
+        wake.collectUntil = Date.now() + 6000 + (cueText() ? 1800 : 0)
         setListening(true)
+        showVoiceBubble(t('listening'))
+        playCue()
         return
       }
       if (stripped) wake.parts.push(stripped)
