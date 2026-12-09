@@ -12,7 +12,7 @@ import { Config, mergeConfig, readConfig } from './lib/config.js'
 import { ensureHelper, resolveDataDir, runUnzip, startHelper } from './lib/helper.js'
 import { Live2d } from './lib/live2d.js'
 import { createPetServer } from './lib/server.js'
-import { plainText, splitText, stripMarkers } from './lib/text.js'
+import { plainText, splitText, stripCues, stripMarkers } from './lib/text.js'
 
 export const name = 'fish-withu'
 export { Config }
@@ -243,14 +243,15 @@ export function apply(ctx, config) {
     const kept = pieces.slice(0, runtime.snapshot.queueMax)
     const id = ++runtime.says
     const emotion = String(options.emotion ?? '').trim()
-    // `text` is what the bubble prints, `speech` is what the voice reads: a line may carry sound
-    // markers ((喷嚏), <#0.4#>) that belong to the voice and must not appear on her chest.
+    // `text` is what the bubble prints, including the body cues the page turns into gestures;
+    // `speech` is what the voice reads: sound markers stay, cues and other markers are gone.
     const chunks = []
     for (const [index, piece] of kept.entries()) {
       const display = stripMarkers(piece)
       if (!display) continue
+      const spoken = stripCues(piece)
       const chunk = { id: `${id}-${index}`, text: display }
-      if (display !== piece) chunk.speech = piece
+      if (display !== spoken) chunk.speech = spoken
       if (emotion) chunk.emotion = emotion
       chunks.push(chunk)
     }

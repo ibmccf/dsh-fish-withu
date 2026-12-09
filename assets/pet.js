@@ -450,6 +450,9 @@
       live2d.app = null
       live2d.model = null
     }
+    // A new rig brings a different parameter set: forget both the active cues and the probes.
+    clearBody()
+    body.presence.clear()
     live2d.visible = null
     live2d.box = null
     els.canvas.classList.add('hidden')
@@ -523,7 +526,15 @@
       updatePetPhysics(internal, dt)
     })
     // After physics and pose, before the draw: the only place a head offset survives this rig.
-    internal.on('beforeModelUpdate', () => applyGaze(internal.coreModel))
+    // Body cues are written in the same place so a gesture is not overwritten by the rig's own pose.
+    let lastBody = performance.now()
+    internal.on('beforeModelUpdate', () => {
+      const now = performance.now()
+      const dt = clamp((now - lastBody) / 1000, 0, 1 / 20)
+      lastBody = now
+      applyGaze(internal.coreModel)
+      applyBody(internal.coreModel, dt)
+    })
     // A finished click gesture leaves the rig on whatever pose its last keyframe wrote; put it back.
     internal.motionManager.on('motionFinish', () => restoreAfterGesture(internal))
     live2d.app = app
@@ -710,6 +721,125 @@
     core.addParameterValueById('ParamEyeBallY', gaze.ey)
   }
 
+  // ---- body cues: 〔脸红〕 -------------------------------------------------
+  // A cue is a short instruction the bubble does not print; the page turns it into Live2D parameter
+  // writes. Presets only touch the rig's own face and hand switches (key1–key13, Movement1–3) plus a
+  // few standard head parameters. The body-lean channels (`LeanInput`, `PositionX`, `AngleZ`) are
+  // deliberately left alone, so no gesture can tip her forward.
+  const BODY_PRESETS = {
+    // 脸
+    脸红: { key7: 1 },
+    落泪: { key2: 1 },
+    流泪: { key2: 1 },
+    冷汗: { key13: 1 },
+    黑脸: { key1: 1 },
+    圈圈眼: { key3: 1, key4: 0, key5: 0, key6: 0 },
+    爱心眼: { key4: 1, key3: 0, key5: 0, key6: 0 },
+    '＞＜': { key5: 1, key3: 0, key4: 0, key6: 0 },
+    屑眼: { key6: 1, key3: 0, key4: 0, key5: 0 },
+    大牙: { key9: 1 },
+    加载: { key8: 1 },
+    眼镜: { key11: 1 },
+    单片眼镜: { key12: 1 },
+    钢盆: { key10: 1 },
+    闭眼: { ParamEyeLOpen: 0.05, ParamEyeROpen: 0.05 },
+    睁眼: { ParamEyeLOpen: 1, ParamEyeROpen: 1 },
+    微笑: { ParamMouthForm: 1 },
+    抿嘴: { ParamMouthForm: -1 },
+    张嘴: { ParamMouthOpenY: 0.9 },
+    // 手
+    竖食指: { Movement3: 1, Movement1: 0, Movement2: 0 },
+    抚胸: { Movement2: 1, Movement1: 0, Movement3: 0 },
+    狗尾草: { Movement1: 1, Movement2: 0, Movement3: 0 },
+    收手: { Movement1: 0, Movement2: 0, Movement3: 0 },
+    // 组合
+    害羞: { key7: 1, key5: 1, key3: 0, key4: 0, key6: 0 },
+    得意: { key6: 1, key9: 1, key3: 0, key4: 0, key5: 0 },
+    感动: { key2: 1, key7: 1 },
+    委屈: { key2: 1, key5: 1, key3: 0, key4: 0, key6: 0 },
+    无语: { key13: 1, key6: 1, key3: 0, key4: 0, key5: 0 },
+  }
+
+  const BODY_HOLD_MS = 3200
+  const CUE = /〔([^〕]*)〕/g
+  // id -> { target, current, until }
+  const body = { entries: new Map(), presence: new Map() }
+
+  /** Cache which parameters this rig actually has: a foreign model must never be written blindly. */
+  function hasParameter(core, id) {
+    if (body.presence.has(id)) return body.presence.get(id)
+    let present = false
+    try { present = typeof core.getParameterIndex === 'function' && core.getParameterIndex(id) >= 0 } catch { present = false }
+    body.presence.set(id, present)
+    return present
+  }
+
+  function setBodyTarget(params, until) {
+    for (const [id, value] of Object.entries(params)) {
+      const previous = body.entries.get(id)
+      body.entries.set(id, { target: value, current: previous ? previous.current : 0, until })
+    }
+  }
+
+  /** Apply the tokens of one cue. Unknown names are ignored so a typo never breaks the line. */
+  function runCue(tokens, holdMs) {
+    const until = performance.now() + holdMs
+    for (const token of tokens) {
+      if (token === '恢复' || token === '收起') { body.entries.clear(); continue }
+      if (token.startsWith('-')) {
+        const preset = BODY_PRESETS[token.slice(1)]
+        if (preset) setBodyTarget(Object.fromEntries(Object.keys(preset).map(id => [id, 0])), until)
+        continue
+      }
+      const direct = /^([\w.]+)\s*=\s*(-?\d+(?:\.\d+)?)$/.exec(token)
+      if (direct) { setBodyTarget({ [direct[1]]: Number(direct[2]) }, until); continue }
+      const preset = BODY_PRESETS[token]
+      if (preset) setBodyTarget(preset, until)
+    }
+  }
+
+  /** Every frame: ease each cue parameter toward its target, then release it once the hold is over. */
+  function applyBody(core, dt) {
+    if (!body.entries.size) return
+    const now = performance.now()
+    const blend = 1 - Math.exp(-16 * dt)
+    for (const [id, entry] of [...body.entries]) {
+      if (!hasParameter(core, id)) { body.entries.delete(id); continue }
+      if (now >= entry.until) entry.target = 0
+      entry.current += (entry.target - entry.current) * blend
+      try { core.setParameterValueById(id, entry.current) } catch { body.entries.delete(id); continue }
+      // Written one last time as it settles, so a part never freezes half-way through a fade.
+      if (entry.target === 0 && Math.abs(entry.current) < 0.01) body.entries.delete(id)
+    }
+  }
+
+  function clearBody() {
+    body.entries.clear()
+  }
+
+  /**
+   * Split a line into the text a bubble prints and the cues it carries. `at` counts printed
+   * characters, so a cue fires exactly when the reveal reaches it.
+   */
+  function parseCues(text) {
+    const source = String(text ?? '')
+    const cues = []
+    let display = ''
+    let last = 0
+    for (const match of source.matchAll(CUE)) {
+      display += source.slice(last, match.index)
+      let raw = match[1].trim()
+      let hold = BODY_HOLD_MS
+      const timed = /^(.*?):\s*(\d+(?:\.\d+)?)$/.exec(raw)
+      if (timed) { raw = timed[1].trim(); hold = clamp(Number(timed[2]) * 1000, 200, 60000) }
+      const tokens = raw.split(/[\s、,，]+/).filter(Boolean)
+      if (tokens.length) cues.push({ at: [...display].length, tokens, hold })
+      last = match.index + match[0].length
+    }
+    display += source.slice(last)
+    return { display, cues }
+  }
+
   // The host only reports a *changed* pointer position, so a mouse that stops moving stops being
   // reported and her gaze falls back to the front after a while. Ask for the position a few times a
   // second instead, so a parked pointer keeps her attention and a distant one still releases it.
@@ -836,6 +966,8 @@
     if (!model) return
     const internal = model.internalModel
     try { internal?.motionManager?.stopAllMotions() } catch (error) { report('warn', `motion reset failed: ${error.message}`) }
+    // A cue belongs to the line that wrote it: once the pose is reset, the face goes back too.
+    clearBody()
     resetParameters(internal?.coreModel)
   }
 
@@ -1080,6 +1212,7 @@
 
   function hideBubble() {
     reveal = null
+    clearBody()
     hostBubble('speech', '', false)
     els.bubble.classList.add('hidden')
     lastHit = ''
@@ -1272,8 +1405,8 @@
   // One reveal at a time: the rAF loop stops as soon as `reveal` no longer points at its state.
   let reveal = null
 
-  function startReveal(model) {
-    const state = { model, started: performance.now(), shown: -1, done: model.plain.length === 0 }
+  function startReveal(model, cues) {
+    const state = { model, cues: cues || [], fired: 0, started: performance.now(), shown: -1, done: model.plain.length === 0 }
     reveal = state
     const tick = () => {
       if (reveal !== state) return
@@ -1282,6 +1415,11 @@
       if (shown !== state.shown) {
         state.shown = shown
         setBubbleText(state.model.plain.slice(0, shown))
+        // A cue fires when the reveal reaches the word it stood in front of.
+        while (state.fired < state.cues.length && state.cues[state.fired].at <= shown) {
+          const cue = state.cues[state.fired++]
+          runCue(cue.tokens, cue.hold)
+        }
       }
       if (shown < state.model.plain.length) requestAnimationFrame(tick)
       else { state.done = true; setBubbleText(state.model.plain) }
@@ -1303,8 +1441,9 @@
     if (!chunk) { current = null; hideBubble(); return }
     current = chunk
     showBubble('', queue.length)
-    const model = timelineFor(chunk.text)
-    const state = startReveal(model)
+    const parsed = parseCues(chunk.text)
+    const model = timelineFor(parsed.display)
+    const state = startReveal(model, parsed.cues)
     let speech = null
     try { speech = await speakChunk(chunk) } catch (error) { report('warn', error) }
     const seconds = Number(speech && speech.seconds) || 0
