@@ -194,10 +194,14 @@
       lastHit = ''
       layoutPet()
     } else if (data.t === 'cursor') {
-      // The host only reports while the pointer is near the window, so remember *when* it last did:
-      // a stale position would leave her staring at the last edge forever.
+      // The host reports the pointer on every move and on every query. Only a *move* counts as
+      // attention: a pointer parked on one spot releases her after `GAZE_IDLE_MS`.
+      const previous = gaze.cursor
       gaze.cursor = data
       gaze.at = performance.now()
+      if (!previous || Math.abs(previous.x - data.x) > 0.5 || Math.abs(previous.y - data.y) > 0.5) {
+        gaze.movedAt = gaze.at
+      }
     } else if (data.t === 'drag-motion') {
       const limit = Number(cfg.physics?.swayAmount ?? 9)
       sway.target = clamp(-data.x * 0.55, -limit, limit)
@@ -339,14 +343,16 @@
   }
 
   function computeHit() {
-    const width = window.innerWidth
-    const height = window.innerHeight
     if (panelOpen) {
       const panel = els.panel.getBoundingClientRect()
       return panel.width && panel.height ? [[panel.left, panel.top, panel.width, panel.height, 0]] : []
     }
-    const pet = els.wrap.offsetWidth || BASE
-    const cx = width / 2
+    // Measure the box itself instead of deriving it from the viewport: the wrap is
+    // centred with a transform, so a window wider than the pet would otherwise shift
+    // every region sideways (the click area sat left of her).
+    const rect = els.wrap.getBoundingClientRect()
+    const pet = rect.width || els.wrap.offsetWidth || BASE
+    const petH = rect.height || pet
     const regions = []
     if (live2d.app) {
       const box = live2d.box
@@ -355,13 +361,13 @@
         const inset = 0.94
         const w = box.width * inset
         const h = box.height * inset
-        regions.push([box.left + (box.width - w) / 2, height - pet + box.top + (box.height - h) / 2, w, h, 1])
+        regions.push([rect.left + box.left + (box.width - w) / 2, rect.top + box.top + (box.height - h) / 2, w, h, 1])
       }
     } else {
-      // The sprite's body is centred at 56% of the box height.
+      // The sprite's body is centred at 56% of its 200×200 viewBox.
       const rx = pet * 0.39
-      const ry = pet * 0.39
-      regions.push([cx - rx, height - pet * 0.56 - ry, rx * 2, ry * 2, 1])
+      const ry = petH * 0.39
+      regions.push([rect.left + pet / 2 - rx, rect.top + petH * 0.56 - ry, rx * 2, ry * 2, 1])
     }
     if (!els.bubble.classList.contains('hidden')) {
       const rect = els.bubble.getBoundingClientRect()
@@ -385,9 +391,12 @@
   function requestWindowSize() {
     if (!cfg || !bridge) return
     const box = desiredBox()
-    const factor = dipFactor()
-    const width = Math.round(box * factor)
-    const height = Math.round((box + 80) * factor)
+    // One CSS pixel is one WPF DIP: the host pins WebView2's zoom so the page can
+    // measure itself. Multiplying by a ratio sampled mid-resize made the two sides
+    // chase each other (672 -> 892 -> 670 -> 893), which showed up as a flicker and
+    // as regions computed for the wrong window.
+    const width = Math.round(box)
+    const height = Math.round(box + 80)
     // Hysteresis: a couple of pixels of rounding must not start a resize loop.
     if (Math.abs(width - requested.w) < 4 && Math.abs(height - requested.h) < 4) return
     requested = { w: width, h: height }
@@ -403,18 +412,19 @@
     }, 720)
   }
 
+  let loggedGeometry = ''
   function syncLayout() {
     if (!cfg) return
     requestWindowSize()
     requestAnimationFrame(() => {
-      const factor = dipFactor()
       const regions = computeHit()
-      if (Math.abs(factor - (window.__hitFactor ?? -1)) > 0.001) {
-        window.__hitFactor = factor
-        report('info', `geometry factor=${factor.toFixed(3)} viewport=${window.innerWidth}x${window.innerHeight} host=${hostView.w}x${hostView.h} hit=${JSON.stringify(regions[0] ?? null)}`)
+      const geometry = `${window.innerWidth}x${window.innerHeight}`
+      if (geometry !== loggedGeometry) {
+        loggedGeometry = geometry
+        report('info', `geometry viewport=${geometry} host=${hostView.w}x${hostView.h} box=${boxSize()} hit=${JSON.stringify(regions[0] ?? null)}`)
       }
-      const hit = JSON.stringify(regions.map(region => [region[0] * factor, region[1] * factor, region[2] * factor, region[3] * factor, region[4]]))
-      if (hit !== lastHit) { lastHit = hit; sendHost({ t: 'hit', r: JSON.parse(hit) }) }
+      const hit = JSON.stringify(regions)
+      if (hit !== lastHit) { lastHit = hit; sendHost({ t: 'hit', r: regions }) }
     })
   }
 
@@ -426,15 +436,9 @@
     layoutPet()
   })
 
-  // The page measures itself in CSS pixels while the host positions in its own DIPs.
-  // `hostView` comes from the host's own report, so this ratio is self-consistent
-  // whatever DPI the two sides think they are running at.
+  // The page and the host both measure in device-independent units (one CSS pixel =
+  // one WPF DIP); `hostView` is kept for diagnostics only.
   let hostView = { w: 0, h: 0 }
-  function dipFactor() {
-    const width = hostView.w || 0
-    const inner = window.innerWidth || 0
-    return width > 0 && inner > 0 ? width / inner : 1
-  }
 
   /** Ask the native host for its own geometry, which the page cannot measure. */
   function reportHostInfo() {
@@ -489,6 +493,18 @@
     els.canvas.classList.add('hidden')
     els.sprite.classList.remove('hidden')
     syncLayout()
+    revealPage()
+  }
+
+  // The native window waits for this signal before it becomes visible: the first
+  // composite of a WebView2 is blank, and showing it painted a white flash. It is
+  // sent once the pet that will stay on screen (model or built-in sprite) is fitted.
+  let revealed = false
+  function revealPage() {
+    if (revealed) return
+    revealed = true
+    // Two frames: one to paint the pet, one to make sure that frame reached the host.
+    requestAnimationFrame(() => requestAnimationFrame(() => sendHost({ t: 'painted' })))
   }
 
   // ---- Live2D -------------------------------------------------------------
@@ -700,11 +716,16 @@
     live2d.box = { left: left * scale, top: top * scale, width: width * scale, height: height * scale }
     lastHit = ''
     syncLayout()
+    // The model is on screen now: this is the first frame worth showing.
+    revealPage()
   }
 
   const sway = { target: 0, lastInput: -Infinity, angle: 0, velocity: 0, time: 0, settle: 1 }
 
-  const gaze = { cursor: null, x: 0, y: 0, ex: 0, ey: 0, at: 0 }
+  const gaze = { cursor: null, x: 0, y: 0, ex: 0, ey: 0, at: 0, movedAt: 0 }
+
+  /** How long a still pointer keeps her attention before she looks forward again. */
+  const GAZE_IDLE_MS = 2000
 
   // Where the head should point, in degrees. The writes happen in `applyGaze`, which runs after the
   // rig's physics: feeding the gaze through `AngleX/AngleY` instead put it behind a heavy pendulum
@@ -716,10 +737,11 @@
     let ex = 0
     let ey = 0
     const box = live2d.box
-    // The last reported position is kept on purpose: a pointer parked next to her should keep her
-    // attention. Only being out of reach (the next report is far away) turns her back to the front.
+    // Only a pointer that is still moving holds her attention. Two seconds after the last movement
+    // the target drops back to straight ahead, and the existing ease takes her there.
     const strength = clamp(Number(cfg.physics?.gaze ?? 1), 0, 2)
-    if (enabled && strength > 0 && box && gaze.cursor && !press) {
+    const awake = performance.now() - gaze.movedAt < GAZE_IDLE_MS
+    if (enabled && strength > 0 && box && gaze.cursor && !press && awake) {
       const rect = els.wrap.getBoundingClientRect()
       const dx = gaze.cursor.x - rect.left - box.left - box.width / 2
       const dy = gaze.cursor.y - rect.top - box.top - box.height * 0.23
@@ -1252,7 +1274,6 @@
     }
     const anchor = bubbleAnchor(kind)
     const style = cfg.bubble || {}
-    const factor = dipFactor()
     // One bubble shows the whole line (it wraps); only this budget can stop it growing. The input
     // bubble has its own, much smaller budget: a transcript longer than a couple of sentences is
     // unreadable over her chest.
@@ -1260,7 +1281,7 @@
       ? clamp(Number(style.voice?.maxChars ?? 100) || 100, 20, 2000)
       : clamp(Number(style.maxChars) || 300, 40, 2000)
     return sendHost({
-      t: 'bubble', kind, text: text || '', x: anchor.x * factor, y: anchor.y * factor, above: anchor.above,
+      t: 'bubble', kind, text: text || '', x: anchor.x, y: anchor.y, above: anchor.above,
       // Where inside the window, as a fraction: the host multiplies it by its own window size, so a
       // DPI or resolution mismatch cannot push the bubble away from her.
       kx: anchor.x / Math.max(1, window.innerWidth || 1),
@@ -1268,7 +1289,7 @@
       visible: visible !== false,
       wave: wave === true,
       max: Math.round(budget),
-      fontSize: (Number(style.fontSize) || 13) * factor,
+      fontSize: Number(style.fontSize) || 13,
       color: style.color || '',
       background: style.background || '',
       fontFamily: style.fontFamily || '',

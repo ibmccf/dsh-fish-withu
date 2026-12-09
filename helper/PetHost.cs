@@ -301,10 +301,14 @@ namespace DshDesktopPet
             // produce a window taller than the screen.
             int most = maxChars > 0 ? maxChars : 300;
             if (text.Length > most) text = text.Substring(0, Math.Max(1, most - 1)).TrimEnd() + "…";
+            bool wasVisible = IsVisible;
+            // A first Show() paints the window before it has been measured and moved, so a
+            // re-shown bubble briefly appears at the old size/position. Keep it transparent
+            // for that one layout pass instead.
+            if (!wasVisible) { Opacity = 0; Show(); }
             _text.Text = text;
-            if (!IsVisible) Show();
             UpdateLayout();
-            if (_handle == IntPtr.Zero) return;
+            if (_handle == IntPtr.Zero) { if (!wasVisible) Opacity = 1; return; }
             if (scale <= 0) scale = 1;
             // `ActualWidth` is in DIPs, while the window is about to render on the pet's monitor,
             // so scale is exactly the factor that turns it into the size it will occupy there.
@@ -322,6 +326,8 @@ namespace DshDesktopPet
             Native.SetWindowPos(_handle, Native.HWND_TOPMOST, left, top, 0, 0,
                 Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
             RaiseAbove();
+            // Only now, with the text measured and the window in place, let it show.
+            if (!wasVisible) Opacity = 1;
         }
     }
 
@@ -426,6 +432,11 @@ namespace DshDesktopPet
         private readonly DispatcherTimer _cursorTimer;
         private Native.POINT _lastCursor;
         private bool _cursorReported;
+        // The window is created with Opacity 0 and revealed on the page's first painted
+        // frame: a layered window with a WebView2 child otherwise shows one blank
+        // composite before the pet appears, which read as a white flash on startup.
+        private bool _revealed;
+        private readonly DispatcherTimer _revealTimer;
 
         private void ReportCursor(object sender, EventArgs e)
         {
@@ -522,6 +533,12 @@ namespace DshDesktopPet
             _cursorTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(40) };
             _cursorTimer.Tick += ReportCursor;
             _cursorTimer.Start();
+            // Invisible until the page proves it has painted; a slow/failed WebView2
+            // still shows up, just three seconds later.
+            Opacity = 0;
+            _revealTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
+            _revealTimer.Tick += delegate { Reveal(); };
+            _revealTimer.Start();
 
             SourceInitialized += OnSourceInitialized;
             Loaded += OnLoaded;
@@ -529,6 +546,18 @@ namespace DshDesktopPet
         }
 
         // ---- lifecycle ---------------------------------------------------------
+
+        /// <summary>
+        /// Reveal the first painted frame. The page calls this once after its initial
+        /// layout; the timer is the fallback for a page that never reports back.
+        /// </summary>
+        private void Reveal()
+        {
+            if (_revealed) return;
+            _revealed = true;
+            _revealTimer.Stop();
+            Opacity = 1;
+        }
 
         private void PlaceInitially()
         {
@@ -787,6 +816,7 @@ namespace DshDesktopPet
             _closed = true;
             _topmostTimer.Stop();
             _cursorTimer.Stop();
+            try { _revealTimer.Stop(); } catch { }
             try { if (_speechBubble != null) _speechBubble.Close(); } catch { }
             try { if (_voiceBubble != null) _voiceBubble.Close(); } catch { }
             try { StopSpeech(); } catch { }
@@ -1537,6 +1567,9 @@ namespace DshDesktopPet
                     };
                     PostToPage(info);
                     Emit("host-info", info);
+                    break;
+                case "painted":
+                    Reveal();
                     break;
                 case "focus":
                     SetInteractive(GetBool(message, "v", false));

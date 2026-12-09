@@ -152,7 +152,12 @@ export function apply(ctx, config) {
           '--clickthrough', runtime.snapshot.clickThrough ? '1' : '0',
           '--offscreen', runtime.snapshot.allowOffscreen ? '1' : '0',
         ]
-        args.push('--w', '480', '--h', '560')
+        // Open at the configured size. Starting at a fixed 480 made the page ask for
+        // its real size a moment later, which showed up as a jump/flicker at launch;
+        // 480 is the page's BASE × 2 and the extra 80 is its bubble/menu headroom.
+        const box = Math.round(480 * Math.min(5, Math.max(0.25, Number(runtime.snapshot.scale) || 1)))
+        args.push('--w', String(box), '--h', String(box + 80))
+        log('info', `pet window ${box}x${box + 80} (scale ${runtime.snapshot.scale})`)
         if (Number.isFinite(x) && Number.isFinite(y)) args.push('--x', String(x), '--y', String(y))
         if (process.env.DSH_DESKTOP_PET_DEVTOOLS === '1') args.push('--devtools', '1')
         runtime.ready = false
