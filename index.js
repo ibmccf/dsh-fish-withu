@@ -585,10 +585,14 @@ export function apply(ctx, config) {
   }
 
   /** Recognise without submitting: the page decides whether a wake phrase was heard. */
+  /**
+   * The wake word is transcribed by the Host's own service, whatever `asrMode` says: it runs every
+   * 2.6 seconds, so a remote endpoint would be called all day for a phrase that is usually not there.
+   */
   async function transcribeOnly(wav) {
     if (!Buffer.isBuffer(wav) || wav.length < 2048) return { text: '' }
     try {
-      const { text } = await recognise(wav, runtime.snapshot.voice || {})
+      const { text } = await recognise(wav, { ...(runtime.snapshot.voice || {}), asrMode: 'dsh' })
       return { text }
     } catch {
       return { text: '' }
