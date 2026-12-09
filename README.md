@@ -51,6 +51,21 @@
 
 命令名与工具名沿用 `desktop-pet` / `pet_say`，方便旧配置和提示词继续工作。
 
+### 给其他插件用
+
+同一 Host 进程里的其他 DSH 插件可以用 `ctx.get('fishWithU')` 拿到这只宠物，服务随插件卸载一起注销：
+
+| 方法 | 说明 |
+|---|---|
+| `say(text, { interrupt })` | 在气泡里说话；长文本按标点拆分排队，返回 `{ shown, chunks, dropped }` |
+| `clear()` | 清空气泡队列 |
+| `status()` | `{ config, status }`：配置、窗口是否运行、页面是否就绪、Live2D 与语音信息 |
+| `start()` / `show()` / `hide()` | 启动窗口 / 显示 / 隐藏 |
+| `openSettings()` | 打开宠物自己的设置面板 |
+
+`dsh-game-companion`（肥鱼实况）的 `petBackend=fish-withu` 就是这样把陪看气泡送过来的——不走回环 HTTP，
+也不外借它的一次性 token。
+
 ## Live2D 与素材
 
 本仓库**不包含** Live2D Cubism SDK、Cubism Core、任何 `.model3.json` / `.moc3` 模型或角色素材。
@@ -84,7 +99,7 @@
 ## 目录结构
 
 ```
-index.js              Host：工具、命令、窗口生命周期、语音输入
+index.js              Host：工具、命令、窗口生命周期、语音输入、给其他插件的 fishWithU 服务
 lib/                  配置、loopback 服务、Live2D 资源、原生宿主构建
 assets/               桌宠页面（pet.js / pet.css / timeline.js）与 MIT 渲染器
 helper/PetHost.cs     WPF + WebView2 原生宿主（首次启动编译）
