@@ -451,7 +451,8 @@
       live2d.model = null
     }
     // A new rig brings a different parameter set: forget both the active cues and the probes.
-    clearBody()
+    // No closing clip here — the model that raised the hand is already gone.
+    clearBody(false)
     body.presence.clear()
     live2d.visible = null
     live2d.box = null
@@ -867,9 +868,21 @@
     }
   }
 
-  function clearBody() {
-    for (const timer of handTimers.values()) clearTimeout(timer)
+  /**
+   * Drop every cue. `close` runs the hand's closing clip and fades the face out instead of dropping
+   * it on the floor: a hand raised by a cue must never be left up after the line is over.
+   */
+  function clearBody(close) {
+    for (const [name, timer] of handTimers) {
+      clearTimeout(timer)
+      if (close) playClip(BODY_PRESETS[name]?.clips?.[1])
+    }
     handTimers.clear()
+    if (close) {
+      const now = performance.now()
+      for (const entry of body.entries.values()) { entry.target = 0; entry.until = now }
+      return
+    }
     body.entries.clear()
   }
 
@@ -1023,7 +1036,7 @@
     const internal = model.internalModel
     try { internal?.motionManager?.stopAllMotions() } catch (error) { report('warn', `motion reset failed: ${error.message}`) }
     // A cue belongs to the line that wrote it: once the pose is reset, the face goes back too.
-    clearBody()
+    clearBody(true)
     resetParameters(internal?.coreModel)
   }
 
@@ -1272,7 +1285,7 @@
 
   function hideBubble() {
     reveal = null
-    clearBody()
+    clearBody(true)
     hostBubble('speech', '', false)
     els.bubble.classList.add('hidden')
     lastHit = ''
