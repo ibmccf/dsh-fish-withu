@@ -242,10 +242,16 @@ export function apply(ctx, config) {
     const pieces = splitText(clean, runtime.snapshot.bubbleMaxChars)
     const kept = pieces.slice(0, runtime.snapshot.queueMax)
     const id = ++runtime.says
+    const emotion = String(options.emotion ?? '').trim()
     broadcast('say', {
       id,
       interrupt: options.interrupt === true,
-      chunks: kept.map((piece, index) => ({ id: `${id}-${index}`, text: piece })),
+      // A per-line emotion rides with each chunk; absent, the page uses the configured tone.
+      chunks: kept.map((piece, index) => {
+        const chunk = { id: `${id}-${index}`, text: piece }
+        if (emotion) chunk.emotion = emotion
+        return chunk
+      }),
     })
     return { id, chunks: kept.length, dropped: pieces.length - kept.length, shown: true }
   }
@@ -267,7 +273,7 @@ export function apply(ctx, config) {
 
   const httpVoice = async body => {
     const tts = runtime.snapshot.tts
-    if (tts.mode === 'minimax') return minimaxSpeech(body.text)
+    if (tts.mode === 'minimax') return minimaxSpeech(body.text, body.emotion)
     if (tts.mode === 'azure') throw new Error('Azure Speech synthesis is not wired up yet')
     if (tts.mode !== 'http' || !tts.url) throw new Error('HTTP voice is not configured')
     let url
@@ -304,12 +310,22 @@ export function apply(ctx, config) {
     return key
   }
 
-  async function minimaxSpeech(text) {
+  /**
+   * One MiniMax speech request. `emotion` is a per-line override (from `pet_say`); without it the
+   * configured `tts.emotion` applies, and empty means the voice's own default tone.
+   */
+  async function minimaxSpeech(text, emotion) {
     const tts = runtime.snapshot.tts
     const key = await providerKey('minimax')
     const voice = tts.voice || 'female-shaonv'
     const endpoint = `https://api.minimaxi.com/v1/t2a_v2${tts.groupId ? `?GroupId=${encodeURIComponent(tts.groupId)}` : ''}`
     const model = !tts.model || tts.model === 'tts-1' ? 'speech-2.8-turbo' : tts.model
+    const voiceSetting = { voice_id: voice, speed: Number(tts.rate) || 1, vol: 1, pitch: 0 }
+    // MiniMax voices that support it accept happy / sad / angry / fearful / disgusted / surprised /
+    // neutral here. Sending it for a voice that does not support it is rejected by the API, so it is
+    // only added when one is actually configured.
+    const mood = String(emotion ?? tts.emotion ?? '').trim()
+    if (mood) voiceSetting.emotion = mood
     const response = await fetch(endpoint, {
       method: 'POST',
       headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
@@ -318,7 +334,7 @@ export function apply(ctx, config) {
         text: String(text).slice(0, 2000),
         stream: false,
         language_boost: 'auto',
-        voice_setting: { voice_id: voice, speed: Number(tts.rate) || 1, vol: 1, pitch: 0 },
+        voice_setting: voiceSetting,
         audio_setting: { sample_rate: 32000, bitrate: 128000, format: 'mp3', channel: 1 },
       }),
       signal: AbortSignal.timeout(30000),
@@ -603,6 +619,11 @@ export function apply(ctx, config) {
       properties: {
         text: { type: 'string', description: 'What the pet should show. Plain text; Markdown is reduced to its words.' },
         interrupt: { type: 'boolean', description: 'Replace what the pet is currently showing instead of queueing after it.' },
+        emotion: {
+          type: 'string',
+          enum: ['happy', 'sad', 'angry', 'fearful', 'disgusted', 'surprised', 'neutral'],
+          description: 'Voice tone for this line (MiniMax speech only); omit to use the configured tone.',
+        },
       },
       required: ['text'],
     },
@@ -625,7 +646,7 @@ export function apply(ctx, config) {
     async execute(args) {
       const text = typeof args?.text === 'string' ? args.text.trim() : ''
       if (!text) throw new Error('pet_say requires non-empty text')
-      const result = await say(text, { interrupt: args?.interrupt === true })
+      const result = await say(text, { interrupt: args?.interrupt === true, emotion: args?.emotion })
       return { shown: result.shown, chunks: result.chunks, dropped: result.dropped }
     },
   }

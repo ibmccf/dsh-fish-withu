@@ -44,6 +44,8 @@
       sVoice: '语音 (TTS)', ttsMode: '模式', ttsOff: '关闭', ttsSapi: '系统语音（离线）', ttsHttp: 'HTTP 接口',
       ttsVoice: '音色', ttsDefaultVoice: '默认', ttsRate: '语速', ttsVolume: '音量',
       ttsUrl: '接口地址 (POST)', ttsModel: '模型', ttsVoiceId: '音色 ID', ttsKeyEnv: 'API Key 环境变量', ttsGroupId: 'GroupId',
+      ttsEmotion: '情绪', ttsEmotionDefault: '跟随音色默认', ttsEmotionHappy: '开心', ttsEmotionSad: '悲伤', ttsEmotionAngry: '生气',
+      ttsEmotionFearful: '害怕', ttsEmotionDisgusted: '厌恶', ttsEmotionSurprised: '惊讶', ttsEmotionNeutral: '中性',
       ttsTry: '试听', ttsTrying: '正在朗读…',
       sLive2d: 'Live2D', live2dLoading: '正在加载 Live2D 模型…', live2dNone: '未启用，当前显示内置桌宠。',
       live2dNeedCore: '缺少 Cubism Core 运行时。', live2dNeedModel: '缺少模型文件（*.model3.json）。',
@@ -87,6 +89,8 @@
       sVoice: 'Voice (TTS)', ttsMode: 'Mode', ttsOff: 'Off', ttsSapi: 'System voice (offline)', ttsHttp: 'HTTP endpoint',
       ttsVoice: 'Voice', ttsDefaultVoice: 'Default', ttsRate: 'Speed', ttsVolume: 'Volume',
       ttsUrl: 'Endpoint (POST)', ttsModel: 'Model', ttsVoiceId: 'Voice ID', ttsKeyEnv: 'API key env var', ttsGroupId: 'GroupId',
+      ttsEmotion: 'Emotion', ttsEmotionDefault: "Voice default", ttsEmotionHappy: 'Happy', ttsEmotionSad: 'Sad', ttsEmotionAngry: 'Angry',
+      ttsEmotionFearful: 'Fearful', ttsEmotionDisgusted: 'Disgusted', ttsEmotionSurprised: 'Surprised', ttsEmotionNeutral: 'Neutral',
       ttsTry: 'Try', ttsTrying: 'Speaking…',
       sLive2d: 'Live2D', live2dLoading: 'Loading Live2D model…', live2dNone: 'Not enabled; showing the built-in pet.',
       live2dNeedCore: 'Cubism Core runtime is missing.', live2dNeedModel: 'Model file (*.model3.json) is missing.',
@@ -1106,7 +1110,7 @@
       setTalking(true)
       try {
         // The clip's real length is what the bubble should stay for, so hand it back to `advance`.
-        const seconds = await playHttpSpeech(chunk.text, volume)
+        const seconds = await playHttpSpeech(chunk.text, volume, chunk.emotion)
         return { seconds: Number(seconds) || 0 }
       } catch (error) {
         report('warn', `tts: ${error && error.message || error}`)
@@ -1128,11 +1132,12 @@
     return curve
   }
 
-  async function playHttpSpeech(text, volume) {
+  async function playHttpSpeech(text, volume, emotion) {
     const response = await fetch(`api/tts?token=${encodeURIComponent(token)}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ text }),
+      // `emotion` is a per-line tone for MiniMax; without it the plugin's configured tone applies.
+      body: JSON.stringify(emotion ? { text, emotion } : { text }),
       credentials: 'same-origin',
     })
     if (!response.ok) throw new Error(`HTTP ${response.status}`)
@@ -2095,6 +2100,17 @@
       )))
       push(row(t('ttsModel'), textField(tts.model || 'speech-2.8-turbo', value => save({ tts: { model: value } }))))
       push(row(t('ttsGroupId'), textField(tts.groupId, value => save({ tts: { groupId: value } })), 'GroupId（可留空）'))
+      // MiniMax voices that support it take a tone per request; `pet_say` can override it per line.
+      push(row(t('ttsEmotion'), select([
+        { value: '', label: t('ttsEmotionDefault') },
+        { value: 'happy', label: t('ttsEmotionHappy') },
+        { value: 'sad', label: t('ttsEmotionSad') },
+        { value: 'angry', label: t('ttsEmotionAngry') },
+        { value: 'fearful', label: t('ttsEmotionFearful') },
+        { value: 'disgusted', label: t('ttsEmotionDisgusted') },
+        { value: 'surprised', label: t('ttsEmotionSurprised') },
+        { value: 'neutral', label: t('ttsEmotionNeutral') },
+      ], tts.emotion || '', value => save({ tts: { emotion: value } }))))
     }
     if (tts.mode === 'http') {
       push(el('div', { class: 'field' }, [el('label', { text: t('ttsUrl') }), textField(tts.url, value => save({ tts: { url: value } }), 'https://host/v1/audio/speech')]))
