@@ -61,7 +61,7 @@
 
 | 方法 | 说明 |
 |---|---|
-| `say(text, { interrupt })` | 在气泡里说话；长文本按标点拆分排队，返回 `{ shown, chunks, dropped }` |
+| `say(text, { interrupt, emotion })` | 在气泡里说话；`emotion` 是逐行音色（`happy`/`sad`/`angry`/`fearful`/`disgusted`/`surprised`/`calm`，只对 MiniMax 生效），长文本按标点拆分排队，返回 `{ shown, chunks, dropped }` |
 | `clear()` | 清空气泡队列 |
 | `status()` | `{ config, status }`：配置、窗口是否运行、页面是否就绪、Live2D 与语音信息 |
 | `start()` / `show()` / `hide()` | 启动窗口 / 显示 / 隐藏 |

@@ -614,8 +614,15 @@ export function apply(ctx, config) {
   // `ctx.get('fishWithU')` returns the object below while this plugin is loaded
   // and undefined once it unloads.
   const service = {
-    /** Show text in the bubble; same behaviour as `pet_say` and `/desktop-pet`. */
-    say: (text, options = {}) => say(text, { interrupt: options.interrupt === true }),
+    /**
+     * Show text in the bubble; same behaviour as `pet_say` and `/desktop-pet`.
+     * `emotion` is the per-line voice tone (MiniMax only); it rides with every
+     * chunk, so a multi-bubble line keeps one mood.
+     */
+    say: (text, options = {}) => say(text, {
+      interrupt: options.interrupt === true,
+      ...(options.emotion ? { emotion: String(options.emotion) } : {}),
+    }),
     /** Empty the bubble queue. */
     clear,
     /** Current configuration plus window/voice/page state. */
