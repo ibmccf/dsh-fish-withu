@@ -58,7 +58,7 @@
       tabLook: '外观', tabBubble: '气泡', tabSound: '声音', tabModel: '模型', tabVoice: '语音输入', tabApi: '接口',
       sPhysics: '物理', physSway: '拖拽滞后幅度 (°)', physStiffness: '回弹刚度', physDamping: '回弹阻尼',
       physBreath: '待机呼吸', physDrift: '待机摆动幅度', physGaze: '视线跟随', physHeadFollow: '头部跟随', physMouth: '张嘴幅度',
-      sVoiceInput: '语音输入（按住说话）', voiceEnabled: '按住她说话', voiceWake: '唤醒词（实验性，留空关闭）', voiceCue: '开始听时说的话',
+      sVoiceInput: '语音输入（按住说话）', voiceEnabled: '按住她说话', voiceWake: '唤醒词（实验性，留空关闭）', voiceCue: '开始听时说的话', voiceWakeIdle: '唤醒后等待多久没内容就退出 (ms)',
       voiceTarget: '语音发送到', voiceTargetAuto: '自动（最近在用的会话）', voiceTargetMissing: '（已关闭的会话）',
       voiceTargetNote: '识别出的这段话发到哪个会话。● 是最近有过动静的那个，「自动」就发给它；不顺眼就直接选定一个。',
       voiceDevice: '麦克风', voiceDeviceAuto: '系统默认', voiceDeviceMissing: '（已拔出的设备）', voiceDeviceN: '麦克风',
@@ -101,7 +101,7 @@
       tabLook: 'Look', tabBubble: 'Bubble', tabSound: 'Sound', tabModel: 'Model', tabVoice: 'Speech', tabApi: 'API',
       sPhysics: 'Physics', physSway: 'Drag lag (°)', physStiffness: 'Spring stiffness', physDamping: 'Spring damping',
       physBreath: 'Idle breathing', physDrift: 'Idle sway', physGaze: 'Gaze follow', physHeadFollow: 'Head follow', physMouth: 'Mouth openness',
-      sVoiceInput: 'Speech input (hold to talk)', voiceEnabled: 'Hold the pet to talk', voiceWake: 'Wake word (experimental; empty turns it off)', voiceCue: 'Line when listening starts',
+      sVoiceInput: 'Speech input (hold to talk)', voiceEnabled: 'Hold the pet to talk', voiceWake: 'Wake word (experimental; empty turns it off)', voiceCue: 'Line when listening starts', voiceWakeIdle: 'Leave after this much silence (ms)',
       voiceTarget: 'Send speech to', voiceTargetAuto: 'Automatic (most recently used)', voiceTargetMissing: '(conversation closed)',
       voiceTargetNote: 'Which conversation a transcript goes to. ● marks the one that was used last, and Automatic follows it.',
       voiceDevice: 'Microphone', voiceDeviceAuto: 'System default', voiceDeviceMissing: '(device unplugged)', voiceDeviceN: 'Microphone',
@@ -1547,6 +1547,16 @@
 
   function wakePhrase() { return String(cfg?.voice?.wakePhrase ?? '').trim() }
 
+  /** How long a wake turn waits for a sentence worth sending before it closes (default 3 s). */
+  function wakeIdle() {
+    return clamp(Number(cfg?.voice?.wakeIdleMs) || 3000, 500, 15000)
+  }
+
+  /** A transcript with nothing but punctuation or a cough is not worth sending anywhere. */
+  function useful(text) {
+    return /[\p{L}\p{N}]/u.test(String(text ?? ''))
+  }
+
   async function startWake() {
     if (!wakePhrase() || wake.active) return
     try {
@@ -1597,6 +1607,9 @@
   async function wakeCycle() {
     const phrase = wakePhrase()
     if (!phrase || !wake.active || wake.busy || talk.active || talk.busy) return
+    // Her cue is spoken into an open microphone that we mute while she talks, so the countdown must
+    // not run during it: otherwise a long cue would eat the whole wait.
+    if (wake.collectUntil && talking) wake.collectUntil = Date.now() + wakeIdle()
     const chunks = wake.chunks
     wake.chunks = []
     const samples = flatten(chunks)
@@ -1613,16 +1626,19 @@
       const stripped = text.split(phrase).join('').trim()
       if (!wake.collectUntil) {
         if (!text.includes(phrase)) return
-        // Heard her name: answer out loud, the same way a held press does, and keep collecting what
-        // comes next. The cue takes a couple of seconds of the window, so it is added back on top.
-        wake.parts = stripped ? [stripped] : []
-        wake.collectUntil = Date.now() + 6000 + (cueText() ? 1800 : 0)
+        // Heard her name: answer out loud, the same way a held press does, then start a countdown that
+        // only a sentence worth sending can restart.
+        wake.parts = useful(stripped) ? [stripped] : []
+        wake.collectUntil = Date.now() + wakeIdle()
         setListening(true)
         showVoiceBubble(t('listening'))
         playCue()
         return
       }
-      if (stripped) wake.parts.push(stripped)
+      if (useful(stripped)) {
+        wake.parts.push(stripped)
+        wake.collectUntil = Date.now() + wakeIdle()
+      }
     } catch (error) {
       report('warn', `wake cycle: ${error && error.message || error}`)
     } finally {
@@ -1634,7 +1650,10 @@
         releaseListeningPose()
         const said = wake.parts.join('，').trim()
         wake.parts = []
+        // Nothing worth sending arrived (a cough, a door, the tail of her own cue): leave quietly
+        // instead of hanging on, and never keep the "listening" bubble on her chest.
         if (said) void submitSpoken(said)
+        else showVoiceBubble('', 0)
       }
     }
   }
@@ -2220,6 +2239,8 @@
       if (devices.length && devices.every(device => !device.label)) deviceNote.textContent = t('voiceDeviceHidden')
     }).catch(() => { deviceSelect.disabled = false })
     push(row(t('voiceWake'), textField(voice.wakePhrase || '', value => save({ voice: { wakePhrase: value } }), '大肥鱼')))
+    // Only the wake word uses this wait: a held press ends when the finger lifts.
+    push(row(t('voiceWakeIdle'), range(voice.wakeIdleMs ?? 3000, 1000, 15000, 250, value => save({ voice: { wakeIdleMs: value } }))))
     push(row(t('voiceCue'), textField(voice.cue ?? '我在听，你说吧', value => save({ voice: { cue: value } }), '我在听，你说吧')))
     // What the last transcript actually did. The two delivery paths behave differently in the chat
     // window, so this line is the quickest way to tell which one ran.
