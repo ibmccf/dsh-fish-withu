@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fish with U</title>
+<link rel="stylesheet" href="pet.css">
+</head>
+<body>
+<div id="stage">
+  <div id="bubble" class="hidden" role="status" aria-live="polite">
+    <div id="bubble-text"></div>
+    <div id="bubble-more" class="hidden"></div>
+    <div id="bubble-tail"></div>
+  </div>
+  <div id="pet-wrap">
+    <canvas id="live2d" class="hidden"></canvas>
+    <svg id="sprite" viewBox="0 0 200 200" aria-label="pet"></svg>
+  </div>
+  <div id="menu" class="hidden" role="menu"></div>
+</div>
+<div id="panel" class="hidden" role="dialog" aria-label="Pet settings"></div>
+<script src="timeline.js"></script>
+<script src="pet.js"></script>
+</body>
+</html>

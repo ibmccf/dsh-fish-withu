@@ -1,0 +1,127 @@
+# 鱼你一起 / dsh-fish-withu
+
+一只住在 DSH 窗口之外的桌面宠物：透明、置顶、可拖拽，会用气泡说话，也能听你按住说话。
+默认是内置的蓝色小鱼；准备好 Live2D 的 Cubism Core 和模型后，可以换成你自己的角色。
+
+> 仅支持 **Windows x64**。需要 .NET Framework 4.8、Microsoft Edge WebView2 Runtime，以及首次启动时
+> 用来编译原生宿主的 .NET Framework 4.x 开发工具（`csc.exe`）。
+
+---
+
+## 她能做什么
+
+- **气泡说话**：`/desktop-pet 你好`、`pet_say` 工具，或让模型自己调用。长文本按标点拆分、排队播放，
+  气泡窗独立于宠物窗口，她贴到屏幕边缘也不会被裁。
+- **按住说话**：按住她约 0.4 秒进入倾听，松手后把录音交给 DSH 的语音识别，识别文本发送到你选定的会话；
+  倾听时她会有前倾、眯眼等姿态。
+- **唤醒词（实验性）**：在设置里填一个词（留空关闭），识别到后进入聆听。
+- **声音**：离线 Windows 系统语音，或 OpenAI 兼容 / MiniMax 的 HTTP 语音；嘴型跟随录音响度。
+- **Live2D（可选）**：自带 MIT 渲染器；模型与 Cubism Core 由你按 Live2D 条款自行准备，没有模型时
+  回落到内置小鱼。
+- **桌面手感**：始终置顶、拖动、点击回弹和「啵」声、鼠标穿透、触控轮廓裁切、位置记忆。
+
+## 安装
+
+1. 确认 Windows x64、.NET Framework 4.8、WebView2 Runtime 已就绪；首次启动需要
+   `C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe`（.NET Framework 4.x Developer Pack 自带）。
+2. 把本仓库放到一个本地目录。
+3. DSH 里 **插件 → 添加插件**，选择该目录（含 `package.json`），或把它写进 profile 的 patch 层：
+
+```yaml
+- insert:
+    - id: fish-withu
+      name: dsh-fish-withu
+      config: {}
+```
+
+首次启动时插件会用 `csc.exe` 把 `helper/PetHost.cs` 编译成小宿主程序，随后打开透明置顶窗口。
+
+## 用法
+
+| 操作 | 说明 |
+|---|---|
+| 左键拖动 | 移动她；轻点触发动作/回弹和音效 |
+| 右键 | 菜单：设置、隐藏、退出 |
+| `/desktop-pet <文字>` | 让她说一句话 |
+| `/desktop-pet show / hide / clear / status / settings` | 显示 / 隐藏 / 清空队列 / 状态 / 打开设置 |
+| `pet_say` 工具 | 模型或插件调用：`{"text":"你好","interrupt":false}` |
+| 按住她 | 进入倾听；松手后识别并发送 |
+| 设置 → 语音输入 | 选麦克风、目标会话、唤醒词、倾听提示语 |
+
+命令名与工具名沿用 `desktop-pet` / `pet_say`，方便旧配置和提示词继续工作。
+
+## Live2D 与素材
+
+本仓库**不包含** Live2D Cubism SDK、Cubism Core、任何 `.model3.json` / `.moc3` 模型或角色素材。
+
+- 在 **设置 → Live2D** 里，先阅读并同意 Live2D 的条款，再让插件从 Live2D 官方站点下载 Cubism Core
+  （`live2dcubismcore.min.js`）和官方示例模型；也可以指向你自己合法持有的文件。
+- 模型与角色设定有各自的许可。以「大肥鱼」为例：角色/模型的权利归其作者（神宫凉子，
+  B 站 BV1KmxY66EZ3），**不要随本仓库二次分发**。
+- `assets/vendor/` 里随包分发的是 MIT 许可的 `pixi.js` 与 `pixi-live2d-display`（第三方渲染器，
+  **不是** Live2D SDK）；完整清单与边界见 [NOTICE](NOTICE)。
+
+## 数据与隐私
+
+插件的数据目录是 `%USERPROFILE%\.dsh\desktop-pet`（设置了 `DSH_HOME` 时是 `$DSH_HOME\desktop-pet`）：
+
+| 内容 | 位置 |
+|---|---|
+| 设置（大小、气泡、TTS、Live2D 路径等） | `settings.json` |
+| 窗口位置 | `position.json` |
+| 下载的 Cubism Core / 模型 | `live2d\` |
+| WebView2 缓存 | `webview2\` |
+
+- **麦克风**：只有按住说话或开启唤醒词时才会打开；关掉开关 / 清空唤醒词后释放。
+- **语音识别**：录音交给 DSH 的语音识别服务（通常是本机 SenseVoice；如果你在 DSH 里选了远程识别
+  服务，音频会按那份配置发出去）。
+- **TTS**：离线系统语音不出本机；HTTP / MiniMax 模式会把气泡文字发到你配置的端点。API Key 从
+  环境变量或 DSH 凭据库读取，不写进仓库。
+- **没有遥测、没有自动更新、没有云端账号**；除了你主动触发的下载、语音和 TTS 端点，插件只和本机
+  loopback 通信。
+
+## 目录结构
+
+```
+index.js              Host：工具、命令、窗口生命周期、语音输入
+lib/                  配置、loopback 服务、Live2D 资源、原生宿主构建
+assets/               桌宠页面（pet.js / pet.css / timeline.js）与 MIT 渲染器
+helper/PetHost.cs     WPF + WebView2 原生宿主（首次启动编译）
+locale/               插件列表里的中英文名称与描述
+NOTICE                第三方许可、Live2D 边界与参考项目
+```
+
+## 开发
+
+- 无前端构建步骤；`assets/` 直接由 loopback 服务器提供。
+- 原生宿主在插件启动时按源码内容哈希编译到数据目录；改 `helper/PetHost.cs` 后需要重载插件
+  （不是只重启桌宠窗口）才会重新编译。
+- 调试可用环境变量：`PET_DEBUG=1`（宿主输出窗口/气泡几何日志）、`PET_SOFTWARE=1`（软件渲染）、
+  `PET_NOSTYLES=1`（跳过扩展样式，诊断用）。
+
+## 已知限制
+
+- 仅 Windows；Linux / macOS 没有原生宿主。
+- 没有 WebView2 Runtime 时窗口无法创建。
+- 多显示器且缩放比例不同时，气泡按宠物所在显示器的物理像素定位；极端跨屏时仍可能被夹回该屏。
+- 唤醒词是实验功能：常听会占用麦克风，误唤醒率取决于环境。
+
+## 许可与署名
+
+本项目代码以 [MIT](LICENSE) 发布。第三方组件、Live2D 的边界，以及参考过思路但没有复制代码的
+项目，都列在 [NOTICE](NOTICE)：
+
+- 随包分发：Microsoft WebView2 SDK（BSD-style）、pixi.js（MIT）、pixi-live2d-display（MIT）。
+- 不随包分发：Live2D Cubism SDK / Cubism Core、Live2D 模型与角色素材。
+- 思路参考（未复制代码、台词、音频或素材）：
+  [Rockau/DeepFish-desktop-pet](https://github.com/Rockau/DeepFish-desktop-pet)、
+  [Ssssshaiiko/WHALEL2D](https://github.com/Ssssshaiiko/WHALEL2D)、
+  [ICEAXEMAN/DeepFish-voice](https://github.com/ICEAXEMAN/DeepFish-voice)、
+  [XiaTian-606/dsh-whale-pulse](https://github.com/XiaTian-606/dsh-whale-pulse)。
+- 角色「大肥鱼」：神宫凉子（B 站 BV1KmxY66EZ3），角色设定 CC BY-NC-SA 4.0；模型不随本仓库分发。
+
+---
+
+English: **Fish with U** is a Windows-only desktop pet for DeepSeek Harness. It is MIT-licensed.
+The Live2D SDK, Cubism Core and models are not bundled; third-party notices and the Live2D boundary
+are in [NOTICE](NOTICE).

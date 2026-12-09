@@ -1,0 +1,2281 @@
+/* Fish with U page.
+ *
+ * The plugin (DSH Host) owns state and serves this page over loopback; the
+ * native host process owns the window. The page is a renderer: it draws the
+ * pet, plays the bubble queue, and forwards window-level requests.
+ *
+ *   page -> plugin : fetch('api/...')            (text, settings, TTS audio)
+ *   plugin -> page : EventSource('api/events')   (state, say, clear)
+ *   page -> host   : window.chrome.webview.postMessage(JSON)  (move, hit, speak)
+ *   host -> page   : window.chrome.webview 'message' event    (voices, speech-end, folder)
+ */
+(() => {
+  'use strict'
+
+  const params = new URLSearchParams(location.search)
+  const settingsWindow = params.get('view') === 'settings'
+  if (settingsWindow) document.body.classList.add('native-settings')
+  const token = params.get('token') || ''
+  const bridge = window.chrome && window.chrome.webview ? window.chrome.webview : null
+  const $ = id => document.getElementById(id)
+  const els = {
+    wrap: $('pet-wrap'), sprite: $('sprite'), canvas: $('live2d'), bubble: $('bubble'),
+    bubbleText: $('bubble-text'), bubbleMore: $('bubble-more'), bubbleTail: $('bubble-tail'), menu: $('menu'), panel: $('panel'),
+  }
+
+  const BASE = 240
+  /** Internal render resolution of the pet canvas; the CSS box scales it. */
+  const CANVAS = 1200
+  const DRAG_THRESHOLD = 5
+
+  const TEXT = {
+    zh: {
+      settings: '设置', hide: '隐藏桌宠', quit: '退出桌宠', saySomething: '说点什么…',
+      title: '桌宠设置', close: '关闭', apply: '完成',
+      sAppearance: '外观', scale: '大小', opacity: '不透明度', topmost: '始终置顶', clickThrough: '鼠标穿透（锁定）',
+      sBubble: '气泡', bubbleMaxChars: '每段字数', bubbleMsPerChar: '每字停留 (ms)',
+      bubbleAlign: '水平位置', alignCenter: '居中', alignLeft: '靠左', alignRight: '靠右',
+      sBubbleOut: '输出气泡（她说话，位于头顶）', sBubbleIn: '输入气泡（麦克风，位于胸前）',
+      bubbleAnchor: '垂直位置（0=头顶 1=脚下）',
+      bubbleOffsetX: '左右偏移 (px)', bubbleOffsetY: '距顶部 (px)', bubbleFontSize: '字号 (px)',
+      bubbleVoiceMaxChars: '输入气泡字数上限',
+      bubbleFont: '字体', fontDefault: '默认', bubbleColor: '文字颜色', bubbleBg: '气泡背景色',
+      sSound: '音效', clickSound: '点击时播放"啵"', soundVolume: '音效音量',
+      sVoice: '语音 (TTS)', ttsMode: '模式', ttsOff: '关闭', ttsSapi: '系统语音（离线）', ttsHttp: 'HTTP 接口',
+      ttsVoice: '音色', ttsDefaultVoice: '默认', ttsRate: '语速', ttsVolume: '音量',
+      ttsUrl: '接口地址 (POST)', ttsModel: '模型', ttsVoiceId: '音色 ID', ttsKeyEnv: 'API Key 环境变量', ttsGroupId: 'GroupId',
+      ttsTry: '试听', ttsTrying: '正在朗读…',
+      sLive2d: 'Live2D', live2dLoading: '正在加载 Live2D 模型…', live2dNone: '未启用，当前显示内置桌宠。',
+      live2dNeedCore: '缺少 Cubism Core 运行时。', live2dNeedModel: '缺少模型文件（*.model3.json）。',
+      live2dAgree: '我已阅读并同意 Live2D 的', live2dLicense: '《Live2D 专有软件许可协议》', live2dSample: '《Live2D 样本数据使用条款》',
+      live2dSamplePick: '官方示例模型', live2dDownloadCore: '下载运行时', live2dDownloadModel: '下载示例模型',
+      live2dPickModel: '选择模型文件夹…', live2dPickCore: '选择运行时文件夹…', live2dClear: '清除',
+      live2dScale: '模型缩放', live2dOffsetY: '垂直偏移',
+      touchMask: '触控区域裁切（只在轮廓内挡触控）',
+      live2dNotice: '本内容使用了 Live2D Inc. 拥有版权的样本数据，样本数据的使用遵循 Live2D Inc. 规定的条款与条件。本内容由作者自行制作。',
+      live2dWorking: '正在处理…', pickModelTitle: '选择包含 *.model3.json 的文件夹', pickCoreTitle: '选择包含 live2dcubismcore.min.js 的文件夹',
+      sApi: '接口', apiNote: '在 DSH 对话里输入 /desktop-pet 文字，或让模型调用 pet_say 工具，桌宠就会用气泡说出来。',
+      tabLook: '外观', tabBubble: '气泡', tabSound: '声音', tabModel: '模型', tabVoice: '语音输入', tabApi: '接口',
+      sPhysics: '物理', physSway: '拖拽滞后幅度 (°)', physStiffness: '回弹刚度', physDamping: '回弹阻尼',
+      physBreath: '待机呼吸', physDrift: '待机摆动幅度', physGaze: '视线跟随', physHeadFollow: '头部跟随', physMouth: '张嘴幅度',
+      sVoiceInput: '语音输入（按住说话）', voiceEnabled: '按住她说话', voiceWake: '唤醒词（实验性，留空关闭）', voiceCue: '开始听时说的话',
+      voiceTarget: '语音发送到', voiceTargetAuto: '自动（最近在用的会话）', voiceTargetMissing: '（已关闭的会话）',
+      voiceTargetNote: '识别出的这段话发到哪个会话。● 是最近有过动静的那个，「自动」就发给它；不顺眼就直接选定一个。',
+      voiceDevice: '麦克风', voiceDeviceAuto: '系统默认', voiceDeviceMissing: '（已拔出的设备）', voiceDeviceN: '麦克风',
+      voiceDeviceNote: '识别用的是这里的麦克风。如果听到的是游戏/系统声音，多半是默认设备被设成了立体声混音。',
+      voiceDeviceHidden: '设备名要先「按住说话」授权一次才会显示；先随便说一句，再打开设置。',
+      voiceLastSend: '上次发送：', voiceLastSendNone: '上次发送：还没有记录（先说一句）。',
+      allowOffscreen: '允许移出屏幕（贴边更近）',
+      resetPosition: '恢复默认位置', hidden: '桌宠已隐藏，可在 DSH 里用 /desktop-pet show 重新显示。',
+      queued: '还有 {n} 段', saveFailed: '保存失败：{e}', ttsFailed: '语音失败：{e}', loaded: '已加载：{name}',
+      downloadFailed: '下载失败：{e}', clickHint: '点击气泡可跳过当前这段',
+      listening: '● 在听…', voiceSending: '识别中…', voiceEmpty: '没听清，再说一次', voiceFailed: '语音识别失败',
+      voiceNoMic: '拿不到麦克风，检查系统权限', voiceNotSent: '已识别，但没有可发送的会话',
+    },
+    en: {
+      settings: 'Settings', hide: 'Hide pet', quit: 'Quit pet', saySomething: 'Say something…',
+      title: 'Pet settings', close: 'Close', apply: 'Done',
+      sAppearance: 'Appearance', scale: 'Size', opacity: 'Opacity', topmost: 'Always on top', clickThrough: 'Mouse pass-through (lock)',
+      sBubble: 'Bubble', bubbleMaxChars: 'Characters per bubble', bubbleMsPerChar: 'Ms per character',
+      bubbleAlign: 'Horizontal position', alignCenter: 'Center', alignLeft: 'Left', alignRight: 'Right',
+      sBubbleOut: 'Output bubble (her speech, above her head)', sBubbleIn: 'Input bubble (microphone, on her chest)',
+      bubbleAnchor: 'Vertical anchor (0 = top of head, 1 = feet)',
+      bubbleOffsetX: 'Side offset (px)', bubbleOffsetY: 'Distance from top (px)', bubbleFontSize: 'Font size (px)',
+      bubbleVoiceMaxChars: 'Input bubble character limit',
+      bubbleFont: 'Font', fontDefault: 'Default', bubbleColor: 'Text colour', bubbleBg: 'Bubble background',
+      sSound: 'Sound', clickSound: 'Play "pop" on click', soundVolume: 'Sound volume',
+      sVoice: 'Voice (TTS)', ttsMode: 'Mode', ttsOff: 'Off', ttsSapi: 'System voice (offline)', ttsHttp: 'HTTP endpoint',
+      ttsVoice: 'Voice', ttsDefaultVoice: 'Default', ttsRate: 'Speed', ttsVolume: 'Volume',
+      ttsUrl: 'Endpoint (POST)', ttsModel: 'Model', ttsVoiceId: 'Voice ID', ttsKeyEnv: 'API key env var', ttsGroupId: 'GroupId',
+      ttsTry: 'Try', ttsTrying: 'Speaking…',
+      sLive2d: 'Live2D', live2dLoading: 'Loading Live2D model…', live2dNone: 'Not enabled; showing the built-in pet.',
+      live2dNeedCore: 'Cubism Core runtime is missing.', live2dNeedModel: 'Model file (*.model3.json) is missing.',
+      live2dAgree: 'I have read and agree to the', live2dLicense: 'Live2D Proprietary Software License', live2dSample: 'Live2D Sample Data Terms',
+      live2dSamplePick: 'Official sample model', live2dDownloadCore: 'Download runtime', live2dDownloadModel: 'Download sample model',
+      live2dPickModel: 'Pick model folder…', live2dPickCore: 'Pick runtime folder…', live2dClear: 'Clear',
+      live2dScale: 'Model scale', live2dOffsetY: 'Vertical offset',
+      touchMask: 'Clip to her silhouette (empty area lets touch through)',
+      live2dNotice: 'This content uses sample data owned and copyrighted by Live2D Inc. The sample data are utilized in accordance with terms and conditions set by Live2D Inc. This content itself is created at the author\'s sole discretion.',
+      live2dWorking: 'Working…', pickModelTitle: 'Select the folder that contains *.model3.json', pickCoreTitle: 'Select the folder that contains live2dcubismcore.min.js',
+      sApi: 'Interface', apiNote: 'Type /desktop-pet <text> in a DSH conversation, or let the model call the pet_say tool, and the pet shows it in a bubble.',
+      tabLook: 'Look', tabBubble: 'Bubble', tabSound: 'Sound', tabModel: 'Model', tabVoice: 'Speech', tabApi: 'API',
+      sPhysics: 'Physics', physSway: 'Drag lag (°)', physStiffness: 'Spring stiffness', physDamping: 'Spring damping',
+      physBreath: 'Idle breathing', physDrift: 'Idle sway', physGaze: 'Gaze follow', physHeadFollow: 'Head follow', physMouth: 'Mouth openness',
+      sVoiceInput: 'Speech input (hold to talk)', voiceEnabled: 'Hold the pet to talk', voiceWake: 'Wake word (experimental; empty turns it off)', voiceCue: 'Line when listening starts',
+      voiceTarget: 'Send speech to', voiceTargetAuto: 'Automatic (most recently used)', voiceTargetMissing: '(conversation closed)',
+      voiceTargetNote: 'Which conversation a transcript goes to. ● marks the one that was used last, and Automatic follows it.',
+      voiceDevice: 'Microphone', voiceDeviceAuto: 'System default', voiceDeviceMissing: '(device unplugged)', voiceDeviceN: 'Microphone',
+      voiceDeviceNote: 'The microphone the recogniser records. If you hear the game or system sound instead, the default device is probably "Stereo Mix".',
+      voiceDeviceHidden: 'Device names appear after the pet has been allowed to use the microphone once — hold to talk once, then reopen the settings.',
+      voiceLastSend: 'Last send:', voiceLastSendNone: 'Last send: nothing yet — say something first.',
+      allowOffscreen: 'Allow moving off screen (closer to the edge)',
+      resetPosition: 'Reset position', hidden: 'Pet hidden. Use /desktop-pet show in DSH to bring it back.',
+      queued: '{n} more', saveFailed: 'Save failed: {e}', ttsFailed: 'Voice failed: {e}', loaded: 'Loaded: {name}',
+      downloadFailed: 'Download failed: {e}', clickHint: 'Click the bubble to skip this part',
+      listening: '● Listening…', voiceSending: 'Transcribing…', voiceEmpty: 'Did not catch that — try again',
+      voiceFailed: 'Speech recognition failed', voiceNoMic: 'No microphone access — check the system permission',
+      voiceNotSent: 'Recognised, but no conversation to send it to',
+    },
+  }
+
+  let state = { config: null, status: null }
+  let cfg = null
+  let queue = []
+  let current = null
+  let advanceTimer = null
+  let panelOpen = false
+  let panelNote = null
+  let busy = false
+  let lastHit = ''
+  let lastFitBox = 0
+  let audioContext = null
+  let speechWaiters = new Map()
+  let folderWaiters = new Map()
+  let idCounter = 0
+  const live2d = { key: '', app: null, model: null, visible: null, box: null, error: '', chestIndex: -1, gesture: false, parts: null }
+  let mouthLevel = 0
+  let talking = false
+
+  const t = (key, vars) => {
+    const dict = TEXT[(cfg && cfg.language) || 'zh'] || TEXT.zh
+    let text = dict[key] ?? TEXT.en[key] ?? key
+    if (vars) for (const [name, value] of Object.entries(vars)) text = text.replace(`{${name}}`, String(value))
+    return text
+  }
+
+  // ---- transport ----------------------------------------------------------
+
+  function sendHost(message) {
+    if (!bridge) return false
+    try { bridge.postMessage(JSON.stringify(message)); return true } catch { return false }
+  }
+
+  async function api(path, body) {
+    const sep = path.includes('?') ? '&' : '?'
+    const response = await fetch(`api/${path}${sep}token=${encodeURIComponent(token)}`, {
+      method: body === undefined ? 'GET' : 'POST',
+      headers: body === undefined ? undefined : { 'content-type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      credentials: 'same-origin',
+    })
+    const text = await response.text()
+    let data = null
+    try { data = text ? JSON.parse(text) : null } catch { data = null }
+    if (!response.ok) throw new Error((data && data.error) || `HTTP ${response.status}`)
+    return data
+  }
+
+  function report(level, message) {
+    sendHost({ t: 'log', level, m: String(message) })
+    if (level === 'error') api('log', { level, m: String(message) }).catch(() => {})
+  }
+
+  window.addEventListener('error', event => report('error', `${event.message} @${event.filename}:${event.lineno}`))
+  window.addEventListener('unhandledrejection', event => report('error', `unhandled: ${event.reason}`))
+
+  if (bridge) {
+    bridge.addEventListener('message', event => {
+      let data = event.data
+      if (typeof data === 'string') { try { data = JSON.parse(data) } catch { return } }
+      if (data && typeof data === 'object') onHostMessage(data)
+    })
+  }
+
+  function onHostMessage(data) {
+    if (data.t === 'speech-end') {
+      const waiter = speechWaiters.get(data.id)
+      if (waiter) { speechWaiters.delete(data.id); waiter(data.ok !== false) }
+    } else if (data.t === 'host-info') {
+      hostView = { w: Number(data.w) || 0, h: Number(data.h) || 0 }
+      lastHit = ''
+      layoutPet()
+    } else if (data.t === 'cursor') {
+      // The host only reports while the pointer is near the window, so remember *when* it last did:
+      // a stale position would leave her staring at the last edge forever.
+      gaze.cursor = data
+      gaze.at = performance.now()
+    } else if (data.t === 'drag-motion') {
+      const limit = Number(cfg.physics?.swayAmount ?? 9)
+      sway.target = clamp(-data.x * 0.55, -limit, limit)
+      sway.lastInput = performance.now()
+    } else if (data.t === 'drag-end') {
+      sway.target = 0
+      releasePress()
+      cancelTalk()
+      // A press that became a recording is not a click.
+      if (talk.active) { void stopListening(); return }
+      if (data.moved !== true) petClicked()
+    } else if (data.t === 'voices') {
+      state.voices = Array.isArray(data.v) ? data.v : []
+      if (panelOpen) renderPanel()
+    } else if (data.t === 'folder') {
+      const waiter = folderWaiters.get(data.id)
+      if (waiter) { folderWaiters.delete(data.id); waiter(data.path || null) }
+    }
+  }
+
+  function connectEvents() {
+    const source = new EventSource(`api/events?token=${encodeURIComponent(token)}`)
+    source.addEventListener('state', event => {
+      try {
+        const next = JSON.parse(event.data)
+        const previousScale = cfg?.scale
+        applyState(next)
+        // A scale change needs a new window size; ask for it after applying.
+        if (previousScale !== next.config?.scale) layoutPet()
+      } catch (error) { report('error', error) }
+    })
+    source.addEventListener('say', event => { if (settingsWindow) return; try { enqueue(JSON.parse(event.data)) } catch (error) { report('error', error) } })
+    source.addEventListener('clear', () => clearQueue())
+    source.addEventListener('effect', event => { try { const data = JSON.parse(event.data); if (data.name === 'pop') clickEffect(); if (data.name === 'open-settings') togglePanel(true) } catch {} })
+    source.onerror = () => { /* EventSource reconnects on its own */ }
+  }
+
+  // ---- state --------------------------------------------------------------
+
+  function applyState(next) {
+    const previous = state
+    state = next
+    cfg = next.config
+    const before = previous && previous.config ? previous.config : null
+    applyConfig(before)
+  }
+
+  function applyConfig(before) {
+    if (!cfg) return
+    if (settingsWindow) {
+      panelOpen = true
+      document.getElementById('stage').classList.add('hidden')
+      els.panel.classList.remove('hidden')
+      renderPanel()
+      return
+    }
+    // The pet box follows the window; the model fills it, so nothing is clipped.
+    const size = boxSize()
+    els.wrap.style.width = `${size}px`
+    els.wrap.style.height = `${size}px`
+    els.wrap.style.opacity = String(clamp(Number(cfg.opacity) || 1, 0.2, 1))
+    document.documentElement.lang = cfg.language === 'en' ? 'en' : 'zh-CN'
+    document.body.classList.toggle('talking', talking)
+    syncTouchMask()
+    // The experimental wake word follows the setting: it starts and stops with the phrase.
+    try { syncWake() } catch (error) { report('warn', `wake: ${error && error.message || error}`) }
+    if (before && before.language !== cfg.language && panelOpen) renderPanel()
+    if (live2d.app && (!before || before.scale !== cfg.scale || before.live2d?.scale !== cfg.live2d?.scale || before.live2d?.offsetY !== cfg.live2d?.offsetY || lastFitBox !== boxSize())) {
+      lastFitBox = boxSize()
+      try { fitLive2d() } catch (error) { fallbackLive2d(error) }
+    }
+    const info = state.status && state.status.live2d ? state.status.live2d : null
+    const key = info && info.coreUrl && info.modelUrl ? `${info.coreUrl}|${info.modelUrl}` : ''
+    if (key !== live2d.key) {
+      live2d.key = key
+      if (key) loadLive2d(info).catch(fallbackLive2d)
+      else { live2d.error = ''; showSprite() }
+    }
+    // Bubble geometry and typography come from settings.
+    const style = cfg.bubble || {}
+    const bubbleStyle = els.bubble.style
+    const align = style.align === 'left' || style.align === 'right' ? style.align : 'center'
+    bubbleStyle.left = align === 'center' ? '50%' : `${Number(style.offsetX) || 0}px`
+    bubbleStyle.right = align === 'right' ? `${Number(style.offsetX) || 0}px` : ''
+    bubbleStyle.top = `${Number(style.offsetY) || 0}px`
+    bubbleStyle.transform = align === 'center' ? 'translateX(-50%)' : ''
+    bubbleStyle.fontSize = `${clamp(Number(style.fontSize) || 13, 9, 32)}px`
+    bubbleStyle.fontFamily = style.fontFamily || ''
+    bubbleStyle.color = style.color || ''
+    bubbleStyle.background = style.background || ''
+    els.bubbleTail.style.background = style.background || ''
+    // The bubble's position and style travel with the text, so a changed anchor, offset or font only
+    // showed up the next time a bubble appeared. Re-place whatever is on screen right now.
+    if (shownBubbles.speech) hostBubble('speech', shownBubbles.speech, true)
+    if (shownBubbles.voice) hostBubble('voice', shownBubbles.voice, true, shownBubbles.wave)
+    lastHit = ''
+    syncLayout()
+    if (panelOpen) renderPanel()
+  }
+
+  // ---- layout and hit regions ---------------------------------------------
+
+  /** The box the settings ask for, before the window can say otherwise. */
+  function desiredBox() {
+    return Math.round(BASE * 2 * clamp(Number(cfg?.scale) || 1, 0.25, 5))
+  }
+
+  /** Rendered pet box on screen, in CSS pixels; the model scales with it. */
+  function boxSize() {
+    const desired = desiredBox()
+    // Never exceed the window: the host clamps the window to the screen, so a box
+    // larger than the viewport would draw her off the edge and clip the clicks.
+    const maxWidth = window.innerWidth || desired
+    const maxHeight = Math.max(120, (window.innerHeight || desired + 80) - 80)
+    return Math.max(80, Math.min(desired, maxWidth, maxHeight))
+  }
+
+  /** Size the pet box to the window and re-fit the model; used on load and on resize. */
+  function layoutPet() {
+    if (!cfg || settingsWindow) return
+    const size = boxSize()
+    els.wrap.style.width = `${size}px`
+    els.wrap.style.height = `${size}px`
+    if (live2d.app && lastFitBox !== size) {
+      lastFitBox = size
+      try { fitLive2d() } catch (error) { fallbackLive2d(error) }
+    }
+    lastHit = ''
+    syncLayout()
+  }
+
+  function computeHit() {
+    const width = window.innerWidth
+    const height = window.innerHeight
+    if (panelOpen) {
+      const panel = els.panel.getBoundingClientRect()
+      return panel.width && panel.height ? [[panel.left, panel.top, panel.width, panel.height, 0]] : []
+    }
+    const pet = els.wrap.offsetWidth || BASE
+    const cx = width / 2
+    const regions = []
+    if (live2d.app) {
+      const box = live2d.box
+      if (box && box.width > 0 && box.height > 0) {
+        // Shrink slightly so the transparent fringe of the model still passes clicks.
+        const inset = 0.94
+        const w = box.width * inset
+        const h = box.height * inset
+        regions.push([box.left + (box.width - w) / 2, height - pet + box.top + (box.height - h) / 2, w, h, 1])
+      }
+    } else {
+      // The sprite's body is centred at 56% of the box height.
+      const rx = pet * 0.39
+      const ry = pet * 0.39
+      regions.push([cx - rx, height - pet * 0.56 - ry, rx * 2, ry * 2, 1])
+    }
+    if (!els.bubble.classList.contains('hidden')) {
+      const rect = els.bubble.getBoundingClientRect()
+      regions.push([rect.left, rect.top, rect.width, rect.height + 8, 0])
+    }
+    if (!els.menu.classList.contains('hidden')) {
+      const rect = els.menu.getBoundingClientRect()
+      regions.push([rect.left, rect.top, rect.width, rect.height, 0])
+    }
+    return regions.map(region => region.map(value => Math.round(value)))
+  }
+
+  /** Ask the host for a window that fits the configured size; it clamps to the screen. */
+  let requested = { w: 0, h: 0 }
+  function requestWindowSize() {
+    if (!cfg || !bridge) return
+    const box = desiredBox()
+    const factor = dipFactor()
+    const width = Math.round(box * factor)
+    const height = Math.round((box + 80) * factor)
+    // Hysteresis: a couple of pixels of rounding must not start a resize loop.
+    if (Math.abs(width - requested.w) < 4 && Math.abs(height - requested.h) < 4) return
+    requested = { w: width, h: height }
+    sendHost({ t: 'resize', w: width, h: height })
+  }
+
+  function syncLayout() {
+    if (!cfg) return
+    requestWindowSize()
+    requestAnimationFrame(() => {
+      const factor = dipFactor()
+      const regions = computeHit()
+      if (Math.abs(factor - (window.__hitFactor ?? -1)) > 0.001) {
+        window.__hitFactor = factor
+        report('info', `geometry factor=${factor.toFixed(3)} viewport=${window.innerWidth}x${window.innerHeight} host=${hostView.w}x${hostView.h} hit=${JSON.stringify(regions[0] ?? null)}`)
+      }
+      const hit = JSON.stringify(regions.map(region => [region[0] * factor, region[1] * factor, region[2] * factor, region[3] * factor, region[4]]))
+      if (hit !== lastHit) { lastHit = hit; sendHost({ t: 'hit', r: JSON.parse(hit) }) }
+    })
+  }
+
+  window.addEventListener('resize', () => layoutPet())
+
+  // The page measures itself in CSS pixels while the host positions in its own DIPs.
+  // `hostView` comes from the host's own report, so this ratio is self-consistent
+  // whatever DPI the two sides think they are running at.
+  let hostView = { w: 0, h: 0 }
+  function dipFactor() {
+    const width = hostView.w || 0
+    const inner = window.innerWidth || 0
+    return width > 0 && inner > 0 ? width / inner : 1
+  }
+
+  /** Ask the native host for its own geometry, which the page cannot measure. */
+  function reportHostInfo() {
+    if (bridge) sendHost({ t: 'host-info' })
+  }
+
+  // ---- built-in pet -------------------------------------------------------
+
+  const SPRITE = `
+    <defs>
+      <radialGradient id="pet-body" cx="38%" cy="30%" r="78%">
+        <stop offset="0" stop-color="#9ccbff"/><stop offset="0.55" stop-color="#4b8ef0"/><stop offset="1" stop-color="#2c6ad0"/>
+      </radialGradient>
+      <radialGradient id="pet-belly" cx="50%" cy="38%" r="72%">
+        <stop offset="0" stop-color="#ffffff" stop-opacity="0.96"/><stop offset="1" stop-color="#d7e8ff" stop-opacity="0.88"/>
+      </radialGradient>
+    </defs>
+    <ellipse class="pet-shadow" cx="100" cy="190" rx="56" ry="7" fill="rgba(0,0,0,0.2)"/>
+    <g class="pet-whole">
+      <path class="pet-ear pet-ear-l" d="M54 54 C40 30 52 12 68 20 C78 26 80 42 74 52 Z" fill="#4b8ef0" stroke="#1d3f7a" stroke-width="4" stroke-linejoin="round"/>
+      <path class="pet-ear pet-ear-r" d="M146 54 C160 30 148 12 132 20 C122 26 120 42 126 52 Z" fill="#4b8ef0" stroke="#1d3f7a" stroke-width="4" stroke-linejoin="round"/>
+      <ellipse cx="100" cy="112" rx="76" ry="74" fill="url(#pet-body)" stroke="#1d3f7a" stroke-width="4"/>
+      <ellipse cx="100" cy="134" rx="45" ry="38" fill="url(#pet-belly)"/>
+      <g class="pet-eyes">
+        <g class="pet-eye"><ellipse cx="72" cy="100" rx="11" ry="14" fill="#17233d"/><circle cx="76" cy="95" r="4.2" fill="#fff"/></g>
+        <g class="pet-eye"><ellipse cx="128" cy="100" rx="11" ry="14" fill="#17233d"/><circle cx="132" cy="95" r="4.2" fill="#fff"/></g>
+      </g>
+      <ellipse cx="50" cy="124" rx="11" ry="6.5" fill="#ff8fa3" opacity="0.6"/>
+      <ellipse cx="150" cy="124" rx="11" ry="6.5" fill="#ff8fa3" opacity="0.6"/>
+      <path class="pet-mouth-closed" d="M90 126 Q100 137 110 126" fill="none" stroke="#17233d" stroke-width="3.5" stroke-linecap="round"/>
+      <ellipse class="pet-mouth-open" cx="100" cy="131" rx="7.5" ry="5.5" fill="#7a2b3a"/>
+      <ellipse cx="76" cy="185" rx="15" ry="8" fill="#2c6ad0" stroke="#1d3f7a" stroke-width="3"/>
+      <ellipse cx="124" cy="185" rx="15" ry="8" fill="#2c6ad0" stroke="#1d3f7a" stroke-width="3"/>
+    </g>`
+
+  function mountSprite() {
+    els.sprite.innerHTML = SPRITE
+  }
+
+  function showSprite() {
+    if (live2d.app) {
+      try { live2d.app.destroy(false, { children: true }) } catch {}
+      live2d.app = null
+      live2d.model = null
+    }
+    live2d.visible = null
+    live2d.box = null
+    els.canvas.classList.add('hidden')
+    els.sprite.classList.remove('hidden')
+    syncLayout()
+  }
+
+  // ---- Live2D -------------------------------------------------------------
+
+  function loadScript(src) {
+    return new Promise((resolve, reject) => {
+      const script = document.createElement('script')
+      script.src = src
+      script.onload = () => resolve()
+      script.onerror = () => reject(new Error(`failed to load ${src}`))
+      document.head.appendChild(script)
+    })
+  }
+
+  async function loadLive2d(info) {
+    panelNote = t('live2dLoading')
+    if (panelOpen) renderPanel()
+    if (live2d.app) showSprite()
+    await loadScript(info.coreUrl)
+    if (!window.Live2DCubismCore) throw new Error('Cubism Core did not initialise')
+    if (!window.PIXI) await loadScript('vendor/pixi.min.js')
+    if (!window.PIXI || !window.PIXI.live2d) await loadScript('vendor/pixi-live2d-display.js')
+    if (!window.PIXI || !window.PIXI.live2d) throw new Error('Live2D renderer is unavailable')
+    const size = CANVAS
+    const app = new window.PIXI.Application({
+      view: els.canvas,
+      width: size,
+      height: size,
+      transparent: true,
+      backgroundAlpha: 0,
+      antialias: true,
+      resolution: window.devicePixelRatio || 1,
+      autoDensity: false,
+      autoStart: true,
+      // The touch mask samples this canvas from a 2D context; without a preserved buffer the
+      // drawing buffer may already be cleared when we read it.
+      preserveDrawingBuffer: true,
+    })
+    const model = await window.PIXI.live2d.Live2DModel.from(info.modelUrl, { autoInteract: false, idleMotionGroup: 'Idle', motionPreload: 'IDLE' })
+    // The Cubism 4 renderer packs multiple clipping regions into one texture.
+    // Size that texture before the first render (including the bounds probe).
+    const masks = model.internalModel.renderer?._clippingManager
+    if (masks) {
+      const gl = app.renderer.gl
+      const maxSize = gl.getParameter(gl.MAX_TEXTURE_SIZE)
+      masks.setClippingMaskBufferSize(Math.min(2048, maxSize))
+    }
+    app.stage.addChild(model)
+    const internal = model.internalModel
+    // The bundled Cubism breath table sways the head by ±7.5° / ±4° / ±5° — far too much for a pet that
+    // should keep facing forward. Trim only the head channels; the body keeps its full breath.
+    try {
+      for (const entry of internal.breath?.getParameters?.() ?? []) {
+        if (/^ParamAngle[XYZ]$/i.test(entry?.parameterId ?? '')) entry.peak *= 0.3
+      }
+    } catch { /* older runtimes expose no breath table */ }
+    // `beforePhysicsUpdate` is not an event pixi-live2d-display ever emits, so the old hook here never
+    // fired: no sway, no breathing, no blinking, no cursor gaze. `afterMotionUpdate` is emitted right
+    // after the motion queue has written its parameters and before expressions, focus and physics run —
+    // the only point where our own additions still reach the rig's physics chain and its draw.
+    let lastPhysics = performance.now()
+    internal.on('afterMotionUpdate', () => {
+      const now = performance.now()
+      const dt = clamp((now - lastPhysics) / 1000, 0, 1 / 30)
+      lastPhysics = now
+      updatePetPhysics(internal, dt)
+    })
+    // After physics and pose, before the draw: the only place a head offset survives this rig.
+    internal.on('beforeModelUpdate', () => applyGaze(internal.coreModel))
+    // A finished click gesture leaves the rig on whatever pose its last keyframe wrote; put it back.
+    internal.motionManager.on('motionFinish', () => restoreAfterGesture(internal))
+    live2d.app = app
+    live2d.model = model
+    live2d.visible = null
+    live2d.box = null
+    live2d.error = ''
+    live2d.gesture = false
+    live2d.parts = null
+    // Cached once per model: -1 means this rig has no chest-clothing parameter at all.
+    try { live2d.chestIndex = internal.coreModel.getParameterIndex('Clothes3') } catch { live2d.chestIndex = -1 }
+    panelNote = t('loaded', { name: info.modelName || '' })
+    report('info', `Live2D model loaded: ${info.modelName || 'unnamed'}`)
+    els.sprite.classList.add('hidden')
+    els.canvas.classList.remove('hidden')
+    app.ticker.add(() => {
+      if (!live2d.model) return
+      try {
+        const core = live2d.model.internalModel.coreModel
+        const mouth = clamp(Number(cfg.physics?.mouthAmp ?? 0.45), 0, 1)
+        core.setParameterValueById('ParamMouthOpenY', talking ? mouthLevel * mouth : 0)
+      } catch {}
+    })
+    fitLive2d()
+    // The resting part opacities are captured once the first frames have run: the pose manager writes
+    // them on its first update, and a snapshot taken before that would keep parts that must stay
+    // hidden. A gesture that is already running wins — wait for it to finish instead.
+    const captureParts = () => {
+      if (live2d.model !== model) return
+      if (live2d.gesture) { setTimeout(captureParts, 500); return }
+      live2d.parts = snapshotPartOpacities(internal)
+    }
+    setTimeout(captureParts, 500)
+    if (panelOpen) renderPanel()
+  }
+
+  function fallbackLive2d(error) {
+    live2d.error = String(error?.message || error)
+    showSprite()
+    renderPanel()
+  }
+
+  /**
+   * Measure the model's visible pixels, ignoring the transparent margins most
+   * models carry. Fitting the drawn area (instead of the raw canvas) is what
+   * keeps the pet filling its box and keeps the click region on the pet.
+   */
+  function measureVisibleBox(app, model) {
+    const PIXI = window.PIXI
+    const size = 128
+    const parent = model.parent
+    const saved = {
+      x: model.x, y: model.y, sx: model.scale.x, sy: model.scale.y,
+      ax: model.anchor.x, ay: model.anchor.y, rt: model.rotation,
+    }
+    let texture = null
+    try {
+      const stage = new PIXI.Container()
+      if (parent) parent.removeChild(model)
+      stage.addChild(model)
+      model.anchor.set(0, 0)
+      model.rotation = 0
+      model.position.set(0, 0)
+      model.scale.set(1)
+      const local = model.getLocalBounds()
+      if (!(local.width > 0) || !(local.height > 0)) throw new Error('empty bounds')
+      const k = Math.min(size / local.width, size / local.height)
+      model.scale.set(k)
+      model.position.set(-local.x * k, -local.y * k)
+      texture = PIXI.RenderTexture.create({ width: size, height: size, resolution: 1 })
+      app.renderer.render(stage, { renderTexture: texture, clear: true })
+      const pixels = app.renderer.extract.pixels(texture)
+      let minX = size, minY = size, maxX = -1, maxY = -1
+      for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size; x++) {
+          if (pixels[(y * size + x) * 4 + 3] > 8) {
+            if (x < minX) minX = x
+            if (y < minY) minY = y
+            if (x > maxX) maxX = x
+            if (y > maxY) maxY = y
+          }
+        }
+      }
+      stage.removeChild(model)
+      if (parent) parent.addChild(model)
+      if (maxX < 0) throw new Error('no visible pixels')
+      return {
+        x: minX / k + local.x,
+        y: minY / k + local.y,
+        width: (maxX - minX + 1) / k,
+        height: (maxY - minY + 1) / k,
+      }
+    } catch {
+      if (parent && model.parent !== parent) parent.addChild(model)
+      return null
+    } finally {
+      if (texture) { try { texture.destroy(true) } catch {} }
+      model.anchor.set(saved.ax, saved.ay)
+      model.rotation = saved.rt
+      model.scale.set(saved.sx, saved.sy)
+      model.position.set(saved.x, saved.y)
+    }
+  }
+
+  function fitLive2d() {
+    const model = live2d.model
+    const app = live2d.app
+    if (!model || !app) return
+    const box = CANVAS
+    const fill = 1
+    const extra = clamp(Number(cfg.live2d && cfg.live2d.scale) || 1, 0.3, 3)
+    const offset = clamp(Number(cfg.live2d && cfg.live2d.offsetY) || 0, -0.9, 0.9)
+    if (!live2d.visible) {
+      live2d.visible = measureVisibleBox(app, model)
+      if (!live2d.visible) {
+        model.scale.set(1)
+        live2d.visible = { x: 0, y: 0, width: model.width || 1, height: model.height || 1 }
+      }
+    }
+    const bounds = live2d.visible
+    const k = Math.min((box * 0.98) / bounds.width, (box * 0.98) / bounds.height) * fill * extra
+    model.anchor.set(0, 0)
+    model.scale.set(k)
+    model.x = box / 2 - (bounds.x + bounds.width / 2) * k
+    model.y = box * 0.99 - (bounds.y + bounds.height) * k + offset * box
+    const left = model.x + bounds.x * k
+    const top = model.y + bounds.y * k
+    const width = bounds.width * k
+    const height = bounds.height * k
+    // Canvas units -> CSS pixels of the current pet box, for hit testing.
+    const scale = boxSize() / CANVAS
+    live2d.box = { left: left * scale, top: top * scale, width: width * scale, height: height * scale }
+    lastHit = ''
+    syncLayout()
+  }
+
+  const sway = { target: 0, lastInput: -Infinity, angle: 0, velocity: 0, time: 0, settle: 1 }
+
+  const gaze = { cursor: null, x: 0, y: 0, ex: 0, ey: 0, at: 0 }
+
+  // Where the head should point, in degrees. The writes happen in `applyGaze`, which runs after the
+  // rig's physics: feeding the gaze through `AngleX/AngleY` instead put it behind a heavy pendulum
+  // (`PhysicsSetting1`: Mobility 0.01, Delay 10, Scale 28), so her head drifted off to one side and
+  // took many seconds to come back.
+  function updateGazeTarget(dt, enabled) {
+    let x = 0
+    let y = 0
+    let ex = 0
+    let ey = 0
+    const box = live2d.box
+    // The last reported position is kept on purpose: a pointer parked next to her should keep her
+    // attention. Only being out of reach (the next report is far away) turns her back to the front.
+    const strength = clamp(Number(cfg.physics?.gaze ?? 1), 0, 2)
+    if (enabled && strength > 0 && box && gaze.cursor && !press) {
+      const rect = els.wrap.getBoundingClientRect()
+      const dx = gaze.cursor.x - rect.left - box.left - box.width / 2
+      const dy = gaze.cursor.y - rect.top - box.top - box.height * 0.23
+      const distance = Math.hypot(dx, dy)
+      const reach = Math.max(180, box.height * 0.85)
+      const proximity = clamp((reach - distance) / (reach * 0.4), 0, 1)
+      // `gaze` is the eye tracking, `headFollow` the head share: 1 → ±4° yaw, 0 keeps the head still.
+      const headFollow = clamp(Number(cfg.physics?.headFollow ?? 1), 0, 6)
+      const lookX = clamp(dx / 105, -1, 1) * proximity
+      const lookY = clamp(-dy / 105, -1, 1) * proximity
+      x = lookX * 4 * headFollow
+      y = lookY * 2 * headFollow
+      ex = lookX * 1.5 * strength
+      ey = lookY * 1.5 * strength
+    }
+    const blend = 1 - Math.exp(-6 * dt)
+    gaze.x += (x - gaze.x) * blend
+    gaze.y += (y - gaze.y) * blend
+    gaze.ex += (ex - gaze.ex) * blend
+    gaze.ey += (ey - gaze.ey) * blend
+  }
+
+  // Added after physics and pose, just before the draw, so nothing downstream overwrites it.
+  function applyGaze(core) {
+    if (Math.abs(gaze.x) < 0.01 && Math.abs(gaze.y) < 0.01 && Math.abs(gaze.ex) < 0.01 && Math.abs(gaze.ey) < 0.01) return
+    core.addParameterValueById('ParamAngleX', gaze.x)
+    core.addParameterValueById('ParamAngleY', gaze.y)
+    // The eyes lead the head a little; it reads as attention rather than a stiff turn.
+    core.addParameterValueById('ParamEyeBallX', gaze.ex)
+    core.addParameterValueById('ParamEyeBallY', gaze.ey)
+  }
+
+  // The host only reports a *changed* pointer position, so a mouse that stops moving stops being
+  // reported and her gaze falls back to the front after a while. Ask for the position a few times a
+  // second instead, so a parked pointer keeps her attention and a distant one still releases it.
+  window.setInterval(() => {
+    if (!cfg || panelOpen || press || !live2d.model) return
+    if (clamp(Number(cfg.physics?.gaze ?? 1), 0, 2) <= 0) return
+    sendHost({ t: 'cursor-query' })
+  }, 400)
+
+  const blink = { next: 2 + Math.random() * 3, progress: -1, length: 0.16 }
+
+  /** Random, irregular blinks; a double blink now and then, as a person does. */
+  function updateBlink(core, dt) {
+    let value = 1
+    if (blink.progress >= 0) {
+      blink.progress += dt
+      const t = blink.progress / blink.length
+      if (t >= 1) { blink.progress = -1; blink.next = 2 + Math.random() * 4.5 }
+      else value = Math.abs(Math.cos(Math.PI * t))
+    } else {
+      blink.next -= dt
+      if (blink.next <= 0) {
+        blink.progress = 0
+        blink.length = 0.13 + Math.random() * 0.08
+        if (Math.random() < 0.18) blink.next = 1.1
+      }
+    }
+    core.setParameterValueById('ParamEyeLOpen', value)
+    core.setParameterValueById('ParamEyeROpen', value)
+  }
+
+  // Idle sway. This rig gets its body and leg motion from its own physics chain: the physics
+  // (大肥鱼.physics3.json) takes PositionX/Y/Z, AngleX/Y/Z, LeanInput and ParamBreath as inputs and
+  // carries them into the chest, hips and — via HipAngleX + PositionZ — the legs (`LEGAngleZ2`).
+  // Only the *body* channels are driven here. The head is deliberately left alone: `AngleZ` is head
+  // roll and `LeanInput` is the "lean forward" input, so either one turns her away from the front.
+  // Periods are non-harmonic (7.9 / 11.3 / 13.7 s) so the motion never visibly repeats.
+  const idleSwayChannels = [
+    { id: 'PositionZ', period: 13.7, amplitude: 0.28, phase: 1.1 },
+    { id: 'PositionY', period: 7.9, amplitude: 0.5, phase: 2.3 },
+  ]
+
+  function updatePetPhysics(internal, deltaSeconds) {
+    const dt = clamp(deltaSeconds, 0, 1 / 30)
+    sway.time += dt
+    const tuning = cfg.physics || {}
+    const target = performance.now() - sway.lastInput < 80 ? sway.target : 0
+    // Underdamped spring: acceleration follows the drag, then overshoots on release.
+    sway.velocity += (Number(tuning.swayStiffness ?? 115) * (target - sway.angle) - Number(tuning.swayDamping ?? 12) * sway.velocity) * dt
+    sway.angle += sway.velocity * dt
+    const core = internal.coreModel
+    const idle = internal.motionManager.state.currentPriority <= window.PIXI.live2d.MotionPriority.IDLE
+    // Ease the sway in and out instead of switching it, or every gesture starts with a visible jump.
+    sway.settle += ((idle ? 1 : 0) - sway.settle) * Math.min(1, dt * 2.5)
+    const amount = Number(tuning.idleSway ?? 1) * sway.settle
+    for (const channel of idleSwayChannels) {
+      core.addParameterValueById(channel.id, amount * channel.amplitude * Math.sin((sway.time * 2 * Math.PI) / channel.period + channel.phase))
+    }
+    // AngleZ is the head-roll input: it carries the drag spring only, never an idle wave.
+    core.addParameterValueById('AngleZ', sway.angle)
+    // PositionX is the body lean: the drag spring plus the slowest of the body waves.
+    core.addParameterValueById('PositionX', sway.angle * 0.45 + amount * 0.35 * Math.sin((sway.time * 2 * Math.PI) / 11.3))
+    // The rig's built-in breath already writes ParamBreath; this is only a gentle extra push so the
+    // chest keeps lifting when the model is still. Keep it small or the breathing doubles.
+    core.addParameterValueById('ParamBreath', amount * 0.03 * Number(tuning.breath ?? 1) * Math.sin(sway.time * 1.5))
+    // Every pose keeps her chest clothing on (`Exp3/胸口衣服` is just Clothes3 = 1). Only corrected when
+    // something actually moved it, so a future outfit toggle is not fought every single frame.
+    if (cfg?.live2d?.chestClothes !== false && live2d.chestIndex >= 0 && core.getParameterValueById('Clothes3') !== 1) {
+      core.setParameterValueById('Clothes3', 1)
+    }
+    // Listening pose — lean forward (`LeanInput`, the same input `Exp3/前倾` uses), the "loading"
+    // glasses (`key8`) and the smug eyes (`key6`). It is held while she records *and* while the
+    // transcript is being worked out, and only released once the result (or the failure) is in.
+    talk.settle += (((talk.active || talk.busy || wake.collectUntil > 0) ? 1 : 0) - talk.settle) * Math.min(1, dt * 6)
+    if (talk.settle > 0.01) {
+      // Absolute, not additive: no motion writes `LeanInput`, so `addParameterValueById` piled the
+      // lean up frame after frame and it stayed on her long after the turn ended.
+      core.setParameterValueById('LeanInput', -Math.abs(Number(cfg?.voice?.lean ?? 14)) * talk.settle)
+      core.setParameterValueById('key3', 0)
+      core.setParameterValueById('key5', 0)
+      core.setParameterValueById('key6', 1)
+      core.setParameterValueById('key8', 1)
+      talk.posed = true
+    } else if (talk.posed) {
+      core.setParameterValueById('key6', 0)
+      core.setParameterValueById('key8', 0)
+      // The pose is written absolutely, so its last value would otherwise stay in the frame's saved
+      // parameters for ever; here the lean eases out to exactly upright.
+      core.setParameterValueById('LeanInput', 0)
+      talk.posed = false
+    }
+    // Blinking writes the eye parameters outright, so it must not run while a gesture animates them.
+    if (idle) updateBlink(core, dt)
+    updateGazeTarget(dt, idle)
+  }
+
+  // A motion that gets interrupted keeps whatever parameter values it last wrote, so clicking again
+  // during the wobble used to freeze her mid-pose with two expressions stacked on top of each other.
+  // Every new gesture therefore starts from the model's own defaults: stop the queue, put every
+  // parameter back, then play. (Parameters are restored by id, so extra/missing ones in other models
+  // are simply ignored.) `ids` narrows the reset to one pose, leaving a running motion alone.
+  function resetParameters(core, ids) {
+    let parameters
+    try { parameters = core?.getModel?.()?.parameters } catch { parameters = undefined }
+    if (!core || !parameters) return
+    for (let index = 0; index < parameters.count; index++) {
+      const id = parameters.ids[index]
+      if (ids && !ids.has(id)) continue
+      try { core.setParameterValueById(id, parameters.defaultValues[index]) } catch {}
+    }
+  }
+
+  // The channels the listening pose writes. It is a parameter pose, not a motion, so when the turn
+  // ends nothing in the rig puts them back: the lean used to stay on her until the next click.
+  const listeningIds = new Set(['LeanInput', 'key3', 'key5', 'key6', 'key8'])
+
+  function releaseListeningPose() {
+    const internal = live2d.model?.internalModel
+    if (!internal) return
+    resetParameters(internal.coreModel, listeningIds)
+  }
+
+  function resetPose(model) {
+    if (!model) return
+    const internal = model.internalModel
+    try { internal?.motionManager?.stopAllMotions() } catch (error) { report('warn', `motion reset failed: ${error.message}`) }
+    resetParameters(internal?.coreModel)
+  }
+
+  // A gesture clip can end on a *swapped* pose: this rig's "切出来" clips fade the default hand out
+  // and a prop in, and only the matching "切回" clip brings the hand back. Played alone as a click
+  // gesture, she stayed with the default hand at near-zero opacity, drawn over the idle motion — the
+  // "did not fully recover" look. So a finished gesture always returns to the resting pose.
+  //
+  // Motion clips can also animate PartOpacity directly (`Target: "PartOpacity"` in the .motion3.json),
+  // which no parameter reset can reach; the opacities measured right after load are kept as the
+  // resting state and put back afterwards.
+  function snapshotPartOpacities(internal) {
+    const core = internal?.coreModel
+    if (!core || typeof core.getPartCount !== 'function') return null
+    let count = 0
+    try { count = core.getPartCount() } catch { return null }
+    const values = new Array(count)
+    for (let index = 0; index < count; index++) {
+      try { values[index] = core.getPartOpacityByIndex(index) } catch { values[index] = 1 }
+    }
+    return values
+  }
+
+  function restorePartOpacities(internal, values) {
+    const core = internal?.coreModel
+    if (!core || !values || typeof core.setPartOpacityByIndex !== 'function') return
+    for (let index = 0; index < values.length; index++) {
+      try { core.setPartOpacityByIndex(index, values[index]) } catch {}
+    }
+  }
+
+  function restoreAfterGesture(internal) {
+    if (!live2d.gesture) return
+    live2d.gesture = false
+    restorePartOpacities(internal, live2d.parts)
+    resetParameters(internal?.coreModel)
+  }
+
+  function tapMotion() {
+    const model = live2d.model
+    if (!model || !window.PIXI || !window.PIXI.live2d) return false
+    const groups = model.internalModel.motionManager.definitions || {}
+    const clips = Object.entries(groups).filter(([group]) => !/^idle$/i.test(group)).flatMap(([group, entries]) => entries.flatMap((clip, index) => /(?:^|\/)idle\.motion3\.json$/i.test(clip?.File ?? '') ? [] : [{ group, index }]))
+    if (!clips.length) return false
+    const choices = clips.length === 1 ? clips : clips.filter(clip => `${clip.group}:${clip.index}` !== live2d.lastClip)
+    // Never let the previous gesture bleed into this one: back to the resting pose first.
+    resetPose(model)
+    const { group, index } = choices[Math.floor(Math.random() * choices.length)]
+    live2d.lastClip = `${group}:${index}`
+    live2d.gesture = false
+    // The promise resolves when the motion has *started*; only then does the finish event belong to
+    // this gesture (the queue is briefly empty between `resetPose` and the first frame).
+    model.motion(group, index, window.PIXI.live2d.MotionPriority.FORCE)
+      .then(started => { if (started) live2d.gesture = true })
+      .catch(error => { report('warn', `Live2D motion failed: ${error.message}`); resetPose(model) })
+    return true
+  }
+
+  // ---- sound and effects --------------------------------------------------
+
+  function getAudioContext() {
+    if (!audioContext) {
+      const Ctor = window.AudioContext || window.webkitAudioContext
+      if (!Ctor) return null
+      try { audioContext = new Ctor() } catch { return null }
+    }
+    if (audioContext.state === 'suspended') audioContext.resume().catch(() => {})
+    return audioContext
+  }
+
+  /** The "啵" (pop): a short rising chirp with a soft click on the attack. */
+  function playPop(volume) {
+    const context = getAudioContext()
+    if (!context || volume <= 0) return
+    const now = context.currentTime
+    const level = clamp(volume, 0, 1)
+    const osc = context.createOscillator()
+    const gain = context.createGain()
+    osc.type = 'sine'
+    osc.frequency.setValueAtTime(320, now)
+    osc.frequency.exponentialRampToValueAtTime(1150, now + 0.045)
+    osc.frequency.exponentialRampToValueAtTime(640, now + 0.12)
+    gain.gain.setValueAtTime(0.0001, now)
+    gain.gain.exponentialRampToValueAtTime(Math.max(0.02, level * 0.9), now + 0.01)
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.17)
+    osc.connect(gain)
+    gain.connect(context.destination)
+    osc.start(now)
+    osc.stop(now + 0.19)
+    const length = Math.floor(context.sampleRate * 0.018)
+    const buffer = context.createBuffer(1, length, context.sampleRate)
+    const data = buffer.getChannelData(0)
+    for (let i = 0; i < length; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / length)
+    const noise = context.createBufferSource()
+    noise.buffer = buffer
+    const noiseGain = context.createGain()
+    noiseGain.gain.value = level * 0.22
+    noise.connect(noiseGain)
+    noiseGain.connect(context.destination)
+    noise.start(now)
+  }
+
+  const clickMotions = [
+    ['scale(1.14, .83)', 'scale(.95, 1.07)', 'scale(1.02, .98)'],
+    ['scale(1.06, .92)', 'translateY(-14px)', 'scale(1.05, .96)'],
+    ['rotate(-5deg)', 'rotate(4deg)', 'rotate(-2deg)'],
+    ['translateX(7px) rotate(3deg)', 'translateX(-5px) rotate(-2deg)', 'translateX(2px)'],
+  ]
+  let lastClickMotion = -1
+  let clickAnimation
+
+  function clickEffect() {
+    const choices = clickMotions.map((_, index) => index).filter(index => index !== lastClickMotion)
+    lastClickMotion = choices[Math.floor(Math.random() * choices.length)]
+    clickAnimation?.cancel()
+    // Drop the leftover mid-air transform too, or a click during the wobble left her tilted.
+    els.wrap.style.transform = 'translateX(-50%)'
+    // Her rig's own motions take over when a model is loaded; the CSS wobble is the sprite fallback.
+    if (!tapMotion() && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      const frames = ['', ...clickMotions[lastClickMotion], ''].map(pose => ({ transform: `translateX(-50%) ${pose}` }))
+      clickAnimation = els.wrap.animate(frames, { duration: 440, easing: 'ease-in-out' })
+    }
+    if (cfg && cfg.clickSound) playPop(Number(cfg.soundVolume) || 0)
+  }
+
+  // ---- speech queue -------------------------------------------------------
+
+  // Set while a decoded clip drives the mouth from its own loudness (`voiceLevels`); the sine
+  // fallback below only runs when no audio is available (SAPI, or a failed decode).
+  let audioMouth = null
+
+  function setTalking(value) {
+    talking = value
+    document.body.classList.toggle('talking', value)
+    if (!value) mouthLevel = 0
+    else {
+      const started = performance.now()
+      const flap = () => {
+        if (!talking) return
+        if (!audioMouth) {
+          const phase = (performance.now() - started) / 105
+          mouthLevel = 0.2 + 0.8 * Math.abs(Math.sin(phase)) * (0.6 + 0.4 * Math.sin(phase / 3.3) ** 2)
+        }
+        requestAnimationFrame(flap)
+      }
+      requestAnimationFrame(flap)
+    }
+  }
+
+  // ---- bubbles ------------------------------------------------------------
+  // Two independent windows owned by the native host: one over her head for what she says, one on her
+  // chest for what the microphone heard. Without the host (plain browser) the page's own bubble is used.
+
+  function bubbleAnchor(kind) {
+    const rect = els.wrap.getBoundingClientRect()
+    const box = live2d.box
+    const left = box ? rect.left + box.left : rect.left
+    const top = box ? rect.top + box.top : rect.top
+    const width = box ? box.width : rect.width
+    const height = box ? box.height : rect.height
+    // Each bubble has its own anchor: 0 sits above her head, 1 at her feet.
+    const place = (cfg.bubble && cfg.bubble[kind]) || {}
+    const anchor = clamp(Number(place.anchor ?? (kind === 'voice' ? 0.55 : 0)), -0.5, 1.5)
+    return {
+      x: left + width / 2 + (Number(place.offsetX) || 0),
+      y: top + height * anchor + (Number(place.offsetY) || 0),
+      above: anchor <= 0.02,
+    }
+  }
+
+  const shownBubbles = { speech: '', voice: '', wave: false }
+
+  function hostBubble(kind, text, visible, wave) {
+    if (!bridge) return false
+    if (visible === false) shownBubbles[kind] = ''
+    else {
+      shownBubbles[kind] = text || ''
+      if (kind === 'voice') shownBubbles.wave = wave === true
+    }
+    const anchor = bubbleAnchor(kind)
+    const style = cfg.bubble || {}
+    const factor = dipFactor()
+    // One bubble shows the whole line (it wraps); only this budget can stop it growing. The input
+    // bubble has its own, much smaller budget: a transcript longer than a couple of sentences is
+    // unreadable over her chest.
+    const budget = kind === 'voice'
+      ? clamp(Number(style.voice?.maxChars ?? 100) || 100, 20, 2000)
+      : clamp(Number(style.maxChars) || 300, 40, 2000)
+    return sendHost({
+      t: 'bubble', kind, text: text || '', x: anchor.x * factor, y: anchor.y * factor, above: anchor.above,
+      // Where inside the window, as a fraction: the host multiplies it by its own window size, so a
+      // DPI or resolution mismatch cannot push the bubble away from her.
+      kx: anchor.x / Math.max(1, window.innerWidth || 1),
+      ky: anchor.y / Math.max(1, window.innerHeight || 1),
+      visible: visible !== false,
+      wave: wave === true,
+      max: Math.round(budget),
+      fontSize: (Number(style.fontSize) || 13) * factor,
+      color: style.color || '',
+      background: style.background || '',
+      fontFamily: style.fontFamily || '',
+    })
+  }
+
+  function setBubbleText(text) {
+    els.bubbleText.textContent = text
+    hostBubble('speech', text)
+  }
+
+  let voiceBubbleTimer = null
+
+  /** The chest bubble: listening state and the transcript, never spoken and never queued as speech. */
+  function showVoiceBubble(text, holdMs, wave) {
+    clearTimeout(voiceBubbleTimer)
+    if (!text) { hostBubble('voice', '', false); return }
+    hostBubble('voice', text, true, wave)
+    if (holdMs > 0) voiceBubbleTimer = setTimeout(() => hostBubble('voice', '', false), holdMs)
+  }
+
+  /** Peak level of one microphone buffer, as 0–1 for the input bubble's waveform. */
+  function levelOf(buffer) {
+    let peak = 0
+    for (let i = 0; i < buffer.length; i += 8) {
+      const value = Math.abs(buffer[i])
+      if (value > peak) peak = value
+    }
+    return clamp(peak * 1.8, 0, 1)
+  }
+
+  function showBubble(text, remaining) {
+    if (remaining > 0) { els.bubbleMore.textContent = t('queued', { n: remaining }); els.bubbleMore.classList.remove('hidden') }
+    else els.bubbleMore.classList.add('hidden')
+    els.bubble.title = t('clickHint')
+    if (!bridge) els.bubble.classList.remove('hidden')
+    setBubbleText(text)
+    els.bubble.style.animation = 'none'
+    void els.bubble.offsetWidth
+    els.bubble.style.animation = ''
+    lastHit = ''
+    syncLayout()
+  }
+
+  function hideBubble() {
+    reveal = null
+    hostBubble('speech', '', false)
+    els.bubble.classList.add('hidden')
+    lastHit = ''
+    syncLayout()
+  }
+
+  function waitSpeech(id, timeoutMs) {
+    return new Promise(resolve => {
+      const timer = setTimeout(() => { speechWaiters.delete(id); resolve(false) }, timeoutMs)
+      speechWaiters.set(id, ok => { clearTimeout(timer); resolve(ok) })
+    })
+  }
+
+  async function speakChunk(chunk) {
+    const tts = cfg.tts || {}
+    // Voice volume is its own gain, up to a 2× boost; it is not tied to the click-sound slider.
+    const volume = clamp(Number(tts.volume) ?? 0.8, 0, 2)
+    if (tts.mode === 'sapi') {
+      const id = `s${++idCounter}`
+      const done = waitSpeech(id, Math.max(8000, chunk.text.length * 600))
+      if (!sendHost({ t: 'speak', id, text: chunk.text, voice: tts.voice || '', rate: Number(tts.rate) || 1, volume })) return { seconds: 0 }
+      setTalking(true)
+      await done
+      setTalking(false)
+      return { seconds: 0 }
+    }
+    if (tts.mode === 'http' || tts.mode === 'minimax') {
+      setTalking(true)
+      try {
+        // The clip's real length is what the bubble should stay for, so hand it back to `advance`.
+        const seconds = await playHttpSpeech(chunk.text, volume)
+        return { seconds: Number(seconds) || 0 }
+      } catch (error) {
+        report('warn', `tts: ${error && error.message || error}`)
+        return { seconds: 0 }
+      } finally {
+        setTalking(false)
+      }
+    }
+  }
+
+  /** Soft-knee curve so a boosted signal stays loud without harsh digital clipping. */
+  function softClipCurve(amount) {
+    const samples = 1024
+    const curve = new Float32Array(samples)
+    for (let i = 0; i < samples; i++) {
+      const x = (i * 2) / (samples - 1) - 1
+      curve[i] = Math.tanh(x * amount) / Math.tanh(amount)
+    }
+    return curve
+  }
+
+  async function playHttpSpeech(text, volume) {
+    const response = await fetch(`api/tts?token=${encodeURIComponent(token)}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text }),
+      credentials: 'same-origin',
+    })
+    if (!response.ok) throw new Error(`HTTP ${response.status}`)
+    const buffer = await response.arrayBuffer()
+    const context = getAudioContext()
+    if (!context) {
+      // No WebAudio: fall back to the element, which cannot exceed its own gain.
+      const url = URL.createObjectURL(new Blob([buffer], { type: 'audio/mpeg' }))
+      try {
+        await new Promise((resolve, reject) => {
+          const audio = new Audio(url)
+          audio.volume = Math.min(1, volume)
+          audio.onended = () => resolve()
+          audio.onerror = () => reject(new Error('audio playback failed'))
+          const play = audio.play()
+          if (play && play.catch) play.catch(() => reject(new Error('audio playback failed')))
+        })
+      } finally { URL.revokeObjectURL(url) }
+      return
+    }
+
+    // Decode so the clip can be normalised: a quiet source still plays at the
+    // configured loudness instead of staying quiet at full slider.
+    const audioBuffer = await new Promise((resolve, reject) => {
+      const task = context.decodeAudioData(buffer.slice(0), resolve, () => reject(new Error('audio decode failed')))
+      if (task && task.then) task.then(resolve, () => reject(new Error('audio decode failed')))
+    })
+    let peak = 0
+    let squares = 0
+    let count = 0
+    for (let channel = 0; channel < audioBuffer.numberOfChannels; channel++) {
+      const data = audioBuffer.getChannelData(channel)
+      for (let i = 0; i < data.length; i += 4) {
+        const value = data[i]
+        const magnitude = Math.abs(value)
+        if (magnitude > peak) peak = magnitude
+        squares += value * value
+        count++
+      }
+    }
+    const rms = Math.sqrt(squares / Math.max(1, count))
+    const normalise = rms > 1e-5 ? clamp(0.16 / rms, 1, 12) : 1
+    const gainValue = clamp(normalise * volume, 0, 12)
+
+    const source = context.createBufferSource()
+    source.buffer = audioBuffer
+    const gain = context.createGain()
+    gain.gain.value = gainValue
+    const shaper = context.createWaveShaper()
+    shaper.curve = softClipCurve(1.6)
+    shaper.oversample = '2x'
+    source.connect(gain)
+    gain.connect(shaper)
+    shaper.connect(context.destination)
+
+    // The mouth follows the clip's own envelope: 33 ms of RMS, scaled against this clip's loud parts
+    // (95th percentile), so a quiet recording opens the mouth as far as a loud one. The animated sine
+    // fallback in `setTalking` stays out of the way while `audioMouth` is set.
+    const mouth = voiceLevels(audioBuffer)
+    mouth.startedAt = 0
+    audioMouth = mouth
+    const tick = () => {
+      if (audioMouth !== mouth) return
+      const elapsed = (context.currentTime - mouth.startedAt) * 1000
+      const index = Math.floor(Math.max(0, elapsed) / mouth.stepMs)
+      mouthLevel = index < mouth.frames.length ? mouth.frames[index] : 0
+      requestAnimationFrame(tick)
+    }
+    try {
+      await new Promise((resolve, reject) => {
+        source.onended = () => resolve()
+        try {
+          source.start()
+          mouth.startedAt = context.currentTime
+          tick()
+        } catch (error) { reject(error) }
+      })
+    } finally {
+      audioMouth = null
+      mouthLevel = 0
+      try { source.disconnect(); gain.disconnect(); shaper.disconnect() } catch {}
+    }
+    report('info', `voice gain=${gainValue.toFixed(2)} rms=${rms.toFixed(3)} peak=${peak.toFixed(2)} frames=${mouth.frames.length}`)
+    return audioBuffer.duration
+  }
+
+  /** One RMS value per `stepMs` of mono-mixed audio, normalised by the clip's 95th percentile. */
+  function voiceLevels(audioBuffer, stepMs = 33) {
+    const rate = audioBuffer.sampleRate
+    const step = Math.max(1, Math.round((rate * stepMs) / 1000))
+    const length = Math.max(1, Math.ceil(audioBuffer.length / step))
+    const channels = []
+    for (let channel = 0; channel < audioBuffer.numberOfChannels; channel++) channels.push(audioBuffer.getChannelData(channel))
+    const frames = new Float32Array(length)
+    for (let index = 0; index < length; index++) {
+      const from = index * step
+      const to = Math.min(from + step, audioBuffer.length)
+      let sum = 0
+      for (let i = from; i < to; i++) {
+        let value = 0
+        for (const data of channels) value += data[i]
+        value /= channels.length
+        sum += value * value
+      }
+      frames[index] = Math.sqrt(sum / Math.max(1, to - from))
+    }
+    const sorted = Float32Array.from(frames).sort()
+    const loud = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))] || 0
+    const floor = loud * 0.06
+    for (let index = 0; index < frames.length; index++) {
+      frames[index] = loud > 1e-6 ? clamp((frames[index] - floor) / (loud - floor), 0, 1) : 0
+    }
+    return { frames, stepMs }
+  }
+
+  function chunkDuration(text) {
+    const perChar = clamp(Number(cfg.bubbleMsPerChar) || 120, 40, 600)
+    const min = clamp(Number(cfg.bubbleMinMs) || 1400, 400, 20000)
+    return Math.max(min, [...text].length * perChar)
+  }
+
+  /** The line's pacing: per-character dwell plus punctuation pauses, from the shared timeline module. */
+  function timelineFor(text) {
+    const charMs = clamp(Number(cfg?.bubbleMsPerChar) || 120, 40, 600)
+    if (window.PetTimeline) return window.PetTimeline.build(text, { charMs })
+    return { plain: text, steps: [], duration: chunkDuration(text) }
+  }
+
+  // One reveal at a time: the rAF loop stops as soon as `reveal` no longer points at its state.
+  let reveal = null
+
+  function startReveal(model) {
+    const state = { model, started: performance.now(), shown: -1, done: model.plain.length === 0 }
+    reveal = state
+    const tick = () => {
+      if (reveal !== state) return
+      const elapsed = performance.now() - state.started
+      const shown = window.PetTimeline ? window.PetTimeline.shownAt(state.model, elapsed) : state.model.plain.length
+      if (shown !== state.shown) {
+        state.shown = shown
+        setBubbleText(state.model.plain.slice(0, shown))
+      }
+      if (shown < state.model.plain.length) requestAnimationFrame(tick)
+      else { state.done = true; setBubbleText(state.model.plain) }
+    }
+    requestAnimationFrame(tick)
+    return state
+  }
+
+  function enqueue(batch) {
+    const chunks = Array.isArray(batch.chunks) ? batch.chunks.filter(chunk => chunk && typeof chunk.text === 'string' && chunk.text.length > 0) : []
+    if (batch.interrupt) clearQueue()
+    queue.push(...chunks)
+    if (!current) advance()
+  }
+
+  async function advance() {
+    clearTimeout(advanceTimer)
+    const chunk = queue.shift()
+    if (!chunk) { current = null; hideBubble(); return }
+    current = chunk
+    showBubble('', queue.length)
+    const model = timelineFor(chunk.text)
+    const state = startReveal(model)
+    let speech = null
+    try { speech = await speakChunk(chunk) } catch (error) { report('warn', error) }
+    const seconds = Number(speech && speech.seconds) || 0
+    // Stay until the words and the recording have both finished; the minimum keeps a one-word line readable.
+    const target = Math.max(model.duration, seconds * 1000, clamp(Number(cfg?.bubbleMinMs) || 1400, 400, 20000))
+    const elapsed = performance.now() - state.started
+    if (target > elapsed) await new Promise(resolve => setTimeout(resolve, target - elapsed))
+    if (reveal === state && !state.done) {
+      state.done = true
+      setBubbleText(model.plain)
+    }
+    // A little air after a spoken line, so the bubble does not vanish on the last syllable.
+    if (seconds > 0) await new Promise(resolve => setTimeout(resolve, 350))
+    if (current === chunk) advance()
+  }
+
+  function clearQueue() {
+    clearTimeout(advanceTimer)
+    queue = []
+    current = null
+    sendHost({ t: 'stop-speech' })
+    setTalking(false)
+    hideBubble()
+  }
+
+  els.bubble.addEventListener('click', () => {
+    if (!current) return
+    // Skip: drop the current chunk; the running advance() notices and stops.
+    sendHost({ t: 'stop-speech' })
+    setTalking(false)
+    current = null
+    advance()
+  })
+
+  // ---- press to talk ------------------------------------------------------
+  // Hold her for `voice.holdMs`, speak, release. The clip is converted to the
+  // canonical 16 kHz mono PCM16 WAV the Host recogniser requires and posted to
+  // `api/voice`, which answers with the transcript (and, unless disabled, sends
+  // it to the conversation as the user's next message).
+
+  const talk = { hold: null, active: false, busy: false, posed: false, chunks: [], stream: null, context: null, source: null, node: null, rate: 48000, settle: 0, ring: null, metered: 0 }
+
+  function setListening(value) {
+    // The native host draws the chest bubble, so the DOM pill would be a second "listening" bubble.
+    if (bridge) {
+      if (talk.ring) talk.ring.style.display = 'none'
+      return
+    }
+    if (!talk.ring) {
+      talk.ring = document.createElement('div')
+      Object.assign(talk.ring.style, {
+        position: 'absolute', left: '50%', top: '10px', transform: 'translateX(-50%)',
+        padding: '3px 10px', borderRadius: '999px', background: 'rgba(18,22,36,.72)', color: '#fff',
+        font: '12px/1.5 "Microsoft YaHei UI", sans-serif', letterSpacing: '1px', pointerEvents: 'none',
+        zIndex: '4', whiteSpace: 'nowrap',
+      })
+      try { talk.ring.animate([{ opacity: 0.55 }, { opacity: 1 }, { opacity: 0.55 }], { duration: 1200, iterations: Infinity }) } catch {}
+      els.wrap.appendChild(talk.ring)
+    }
+    talk.ring.textContent = t('listening')
+    talk.ring.style.display = value ? 'block' : 'none'
+  }
+
+  function scheduleTalk() {
+    cancelTalk()
+    if (cfg?.voice?.enabled === false) return
+    const wait = clamp(Number(cfg?.voice?.holdMs ?? 400), 200, 1500)
+    talk.hold = setTimeout(() => { talk.hold = null; void startListening() }, wait)
+  }
+
+  function cancelTalk() {
+    if (talk.hold) { clearTimeout(talk.hold); talk.hold = null }
+  }
+
+  // ---- audio input --------------------------------------------------------
+  // Which microphone is recorded. Default is whatever Windows calls default, which on some machines
+  // is a stereo-mix/loopback device — that records the game instead of the player.
+
+  async function audioInputs() {
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.enumerateDevices !== 'function') return []
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices()
+      return devices.filter(device => device.kind === 'audioinput')
+    } catch { return [] }
+  }
+
+  function audioConstraints(extra, ignoreDevice) {
+    const audio = { channelCount: 1, echoCancellation: true, noiseSuppression: true, ...(extra || {}) }
+    const id = ignoreDevice ? '' : String(cfg?.voice?.deviceId ?? '').trim()
+    // `exact` fails loudly instead of silently falling back to another microphone.
+    if (id) audio.deviceId = { exact: id }
+    return { audio }
+  }
+
+  /** Open the chosen microphone; a device that vanished falls back to the system default. */
+  async function openMicrophone(extra) {
+    try {
+      return await navigator.mediaDevices.getUserMedia(audioConstraints(extra))
+    } catch (error) {
+      if (!String(cfg?.voice?.deviceId ?? '').trim()) throw error
+      report('warn', `microphone ${cfg.voice.deviceId}: ${error && error.message || error}`)
+      return await navigator.mediaDevices.getUserMedia(audioConstraints(extra, true))
+    }
+  }
+
+  async function startListening() {
+    if (talk.active || talk.busy || !press) return
+    try {
+      const stream = await openMicrophone({ autoGainControl: true })
+      // The press may have ended while the permission dialog was up.
+      if (!press) { stream.getTracks().forEach(track => track.stop()); return }
+      const context = new (window.AudioContext || window.webkitAudioContext)()
+      await context.resume()
+      const source = context.createMediaStreamSource(stream)
+      const node = context.createScriptProcessor(4096, 1, 1)
+      talk.chunks = []
+      node.onaudioprocess = event => {
+        // Never record her own voice: the microphone would otherwise pick up the "我在听" cue and the
+        // recogniser would transcribe her instead of the user.
+        if (!talk.active || talking) return
+        const buffer = event.inputBuffer.getChannelData(0)
+        talk.chunks.push(new Float32Array(buffer))
+        // Drive the waveform in the input bubble; ~20 reports a second is plenty for bars.
+        const now = performance.now()
+        if (bridge && now - talk.metered > 50) {
+          talk.metered = now
+          sendHost({ t: 'voice-level', v: levelOf(buffer) })
+        }
+      }
+      source.connect(node)
+      node.connect(context.destination)
+      talk.active = true
+      talk.stream = stream
+      talk.context = context
+      talk.source = source
+      talk.node = node
+      talk.rate = context.sampleRate || 48000
+      setListening(true)
+      // The chest bubble stays for the whole recording and is only replaced by the transcript.
+      showVoiceBubble(t('listening'))
+      playCue()
+    } catch (error) {
+      report('warn', `microphone: ${error && error.message || error}`)
+      showVoiceBubble(t('voiceNoMic'), 3000)
+    }
+  }
+
+  function showLocal(text) {
+    if (text) enqueue({ chunks: [{ id: `local-${++idCounter}`, text }] })
+  }
+
+  /** The line she says the moment listening starts: bubble first, then TTS when it is on. */
+  function playCue() {
+    const cue = String(cfg?.voice?.cue ?? '').trim()
+    if (!cue) return
+    enqueue({ interrupt: true, chunks: [{ id: `cue-${++idCounter}`, text: cue }] })
+  }
+
+  function flatten(chunks) {
+    let length = 0
+    for (const chunk of chunks) length += chunk.length
+    const out = new Float32Array(length)
+    let offset = 0
+    for (const chunk of chunks) { out.set(chunk, offset); offset += chunk.length }
+    return out
+  }
+
+  /** Linear resample; the recogniser only accepts 16 kHz. */
+  function resample(input, from, to) {
+    if (!input.length || from === to) return input
+    const ratio = from / to
+    const length = Math.max(1, Math.round(input.length / ratio))
+    const out = new Float32Array(length)
+    for (let index = 0; index < length; index++) {
+      const position = index * ratio
+      const base = Math.floor(position)
+      const next = Math.min(base + 1, input.length - 1)
+      const weight = position - base
+      out[index] = input[base] * (1 - weight) + input[next] * weight
+    }
+    return out
+  }
+
+  function encodeWav(samples, rate) {
+    const buffer = new ArrayBuffer(44 + samples.length * 2)
+    const view = new DataView(buffer)
+    const text = (offset, value) => { for (let index = 0; index < value.length; index++) view.setUint8(offset + index, value.charCodeAt(index)) }
+    text(0, 'RIFF'); view.setUint32(4, 36 + samples.length * 2, true); text(8, 'WAVE')
+    text(12, 'fmt '); view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true)
+    view.setUint32(24, rate, true); view.setUint32(28, rate * 2, true); view.setUint16(32, 2, true); view.setUint16(34, 16, true)
+    text(36, 'data'); view.setUint32(40, samples.length * 2, true)
+    let offset = 44
+    for (let index = 0; index < samples.length; index++, offset += 2) {
+      const sample = Math.max(-1, Math.min(1, samples[index]))
+      view.setInt16(offset, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true)
+    }
+    return new Blob([buffer], { type: 'audio/wav' })
+  }
+
+  async function stopListening() {
+    if (!talk.active) return
+    // Take `busy` first: the listening pose is held while either flag is set, so the lean must not
+    // drop in the gap between closing the microphone and starting the request.
+    talk.busy = true
+    talk.active = false
+    setListening(false)
+    const rate = talk.rate
+    try { talk.node?.disconnect(); talk.source?.disconnect() } catch { /* already gone */ }
+    try { talk.stream?.getTracks().forEach(track => track.stop()) } catch { /* already gone */ }
+    try { await talk.context?.close() } catch { /* already gone */ }
+    const chunks = talk.chunks
+    talk.chunks = []
+    try {
+      const samples = flatten(chunks)
+      if (samples.length < rate * 0.25) { showVoiceBubble(t('voiceEmpty'), 2500); return }
+      showVoiceBubble(t('voiceSending'))
+      const wav = encodeWav(resample(samples, rate, 16000), 16000)
+      const response = await fetch('api/voice', {
+        method: 'POST', body: wav, credentials: 'same-origin',
+        headers: { 'content-type': 'application/octet-stream' }, signal: AbortSignal.timeout(70000),
+      })
+      const result = await response.json().catch(() => null)
+      if (!response.ok) throw new Error(result?.error || `HTTP ${response.status}`)
+      if (!result?.text) { showVoiceBubble(t('voiceEmpty'), 2500); return }
+      // The transcript belongs to the chest bubble only: not spoken, not queued as her speech.
+      showVoiceBubble(result.submitted ? result.text : `${result.text}（${result.reason || t('voiceNotSent')}）`, 6000)
+    } catch (error) {
+      report('warn', `voice: ${error && error.message || error}`)
+      showVoiceBubble(t('voiceFailed'), 3000)
+    } finally {
+      talk.busy = false
+      // Nothing to recognise, a failed request or a normal transcript: the listening pose goes back to
+      // idle in every one of those cases.
+      releaseListeningPose()
+    }
+  }
+
+  // ---- experimental wake word --------------------------------------------
+  // With `voice.wakePhrase` set she keeps a cheap loop running: 2.6 s of audio goes to the Host
+  // recogniser (local SenseVoice), and only a phrase match starts a listening turn. Each cycle's
+  // audio is dropped right after it is transcribed; nothing is kept or uploaded.
+
+  const wake = { active: false, stream: null, context: null, source: null, node: null, chunks: [], timer: null, rate: 48000, busy: false, collectUntil: 0, parts: [] }
+
+  function wakePhrase() { return String(cfg?.voice?.wakePhrase ?? '').trim() }
+
+  async function startWake() {
+    if (!wakePhrase() || wake.active) return
+    try {
+      const stream = await openMicrophone()
+      const context = new (window.AudioContext || window.webkitAudioContext)()
+      await context.resume()
+      const source = context.createMediaStreamSource(stream)
+      const node = context.createScriptProcessor(4096, 1, 1)
+      node.onaudioprocess = event => { if (wake.active) wake.chunks.push(new Float32Array(event.inputBuffer.getChannelData(0))) }
+      source.connect(node)
+      node.connect(context.destination)
+      wake.active = true
+      wake.stream = stream
+      wake.context = context
+      wake.source = source
+      wake.node = node
+      wake.rate = context.sampleRate || 48000
+      wake.chunks = []
+      wake.timer = setInterval(() => { void wakeCycle() }, 2600)
+    } catch (error) {
+      report('warn', `wake word: ${error && error.message || error}`)
+    }
+  }
+
+  function stopWake() {
+    if (!wake.active) return
+    wake.active = false
+    clearInterval(wake.timer)
+    wake.timer = null
+    try { wake.node?.disconnect(); wake.source?.disconnect() } catch { /* already gone */ }
+    try { wake.stream?.getTracks().forEach(track => track.stop()) } catch { /* already gone */ }
+    try { wake.context?.close() } catch { /* already gone */ }
+    wake.chunks = []
+    wake.parts = []
+    wake.collectUntil = 0
+    setListening(false)
+    releaseListeningPose()
+    showVoiceBubble('')
+  }
+
+  function syncWake() {
+    if (wakePhrase() && !wake.active) void startWake()
+    else if (!wakePhrase() && wake.active) stopWake()
+  }
+
+  async function wakeCycle() {
+    const phrase = wakePhrase()
+    if (!phrase || !wake.active || wake.busy || talk.active || talk.busy) return
+    const chunks = wake.chunks
+    wake.chunks = []
+    const samples = flatten(chunks)
+    if (samples.length < wake.rate * 0.8) return
+    wake.busy = true
+    try {
+      const response = await fetch('api/wake', {
+        method: 'POST', body: encodeWav(resample(samples, wake.rate, 16000), 16000), credentials: 'same-origin',
+        headers: { 'content-type': 'application/octet-stream' }, signal: AbortSignal.timeout(30000),
+      })
+      const result = await response.json().catch(() => null)
+      const text = String(result?.text ?? '').trim()
+      if (!text) return
+      const stripped = text.split(phrase).join('').trim()
+      if (!wake.collectUntil) {
+        if (!text.includes(phrase)) return
+        // Heard her name: announce it and keep collecting what comes next.
+        wake.parts = stripped ? [stripped] : []
+        wake.collectUntil = Date.now() + 6000
+        setListening(true)
+        return
+      }
+      if (stripped) wake.parts.push(stripped)
+    } catch (error) {
+      report('warn', `wake cycle: ${error && error.message || error}`)
+    } finally {
+      wake.busy = false
+      if (wake.collectUntil && Date.now() >= wake.collectUntil) {
+        wake.collectUntil = 0
+        setListening(false)
+        // The wake-word turn is over too: drop the lean and go back to the idle animation.
+        releaseListeningPose()
+        const said = wake.parts.join('，').trim()
+        wake.parts = []
+        if (said) void submitSpoken(said)
+      }
+    }
+  }
+
+  async function submitSpoken(text) {
+    try {
+      const response = await fetch('api/voice-text', {
+        method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text }),
+      })
+      const result = await response.json().catch(() => null)
+      showVoiceBubble(result?.submitted ? text : `${text}（${result?.reason || t('voiceNotSent')}）`, 6000)
+    } catch (error) {
+      report('warn', `wake submit: ${error && error.message || error}`)
+    }
+  }
+
+  // ---- drag and click -----------------------------------------------------
+  // The window host performs the drag natively: it captures the mouse and moves
+  // the window by the cursor's physical displacement. The page only reports the
+  // press and reacts to the result, so the window cannot drift.
+
+  let press = null
+
+  els.wrap.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || !event.isPrimary || press || !cfg || panelOpen) return
+    // A finger arrives as a pointer with a different type: the host cannot follow the mouse cursor
+    // for it, so it gets the raw screen coordinates and the page drives the movement.
+    const touch = event.pointerType !== 'mouse'
+    press = { id: event.pointerId, x: event.clientX, y: event.clientY, touch }
+    els.wrap.classList.add('dragging')
+    if (bridge) sendHost({ t: 'drag-start', touch, x: event.screenX, y: event.screenY })
+    // Holding still starts listening; moving first cancels it and drags instead.
+    scheduleTalk()
+  })
+
+  window.addEventListener('pointermove', event => {
+    if (!press) return
+    if (press.touch && bridge) sendHost({ t: 'drag-move', x: event.screenX, y: event.screenY })
+    if (!talk.hold) return
+    if (Math.hypot(event.clientX - press.x, event.clientY - press.y) > DRAG_THRESHOLD) cancelTalk()
+  })
+
+  function releasePress() {
+    press = null
+    els.wrap.classList.remove('dragging')
+  }
+
+  function petClicked() {
+    clickEffect()
+    api('click', {}).catch(() => {})
+  }
+
+  // The host ends a mouse drag on WM_LBUTTONUP, but a touch that lands on the WebView2 never reaches
+  // the window procedure, so the page has to say when the finger is lifted.
+  function endTouchDrag() {
+    if (!press || !press.touch) return false
+    if (bridge) sendHost({ t: 'drag-end' })
+    releasePress()
+    cancelTalk()
+    if (talk.active) { void stopListening(); return true }
+    return false
+  }
+
+  // Without the native host (plain browser) a click is a press that did not move.
+  window.addEventListener('pointerup', event => {
+    if (!press || event.pointerId !== press.id) return
+    const moved = Math.hypot(event.clientX - press.x, event.clientY - press.y) > DRAG_THRESHOLD
+    if (endTouchDrag()) return
+    if (bridge) return
+    releasePress()
+    cancelTalk()
+    if (talk.active) { void stopListening(); return }
+    if (!moved) petClicked()
+  })
+  window.addEventListener('pointercancel', event => {
+    if (!endTouchDrag()) releasePress()
+  })
+
+  // ---- touch mask ---------------------------------------------------------
+  // Windows only applies the per-pixel alpha of a layered window to the mouse; touch and pen are
+  // routed by the window geometry. The host therefore clips the window to a coarse mask of the
+  // pixels she actually covers. Any non-zero alpha keeps the whole cell, so nothing visible is cut.
+
+  const maskCanvas = document.createElement('canvas')
+  let maskBusy = false
+  let maskKey = ''
+  let touchMaskOn = true
+  // Sixteen nearest samples per cell. A smoothed downscale *averages* alpha, so a thin tail or an
+  // antenna falls under the threshold and the cell is dropped; a single sample per cell instead
+  // lands in the gap between two strands. Any opaque subsample keeps the cell.
+  const MASK_COLS = 64
+  const MASK_SUB = 4
+
+  // The region is window geometry, so the host owns it: switching the clip off has to be said out
+  // loud, otherwise the last shape stays applied and the page cannot undo it from the DOM side.
+  function syncTouchMask() {
+    const wanted = cfg?.live2d?.touchMask !== false
+    if (wanted === touchMaskOn) return
+    touchMaskOn = wanted
+    maskKey = ''
+    sendHost({ t: 'touch-mask', v: wanted })
+  }
+
+  function sampleTouchMask() {
+    const app = live2d.app
+    if (!app || !app.view || maskBusy || panelOpen) return
+    // The switch turns the region off; touch then blocks the transparent corners again.
+    if (!touchMaskOn || cfg?.live2d?.touchMask === false) return
+    const cols = MASK_COLS
+    const rows = Math.max(16, Math.round((cols * (window.innerHeight || 1)) / Math.max(1, window.innerWidth || 1)))
+    maskBusy = true
+    try {
+      const fineCols = cols * MASK_SUB
+      const fineRows = rows * MASK_SUB
+      maskCanvas.width = fineCols
+      maskCanvas.height = fineRows
+      const context = maskCanvas.getContext('2d', { willReadFrequently: true })
+      context.clearRect(0, 0, fineCols, fineRows)
+      context.imageSmoothingEnabled = false
+      context.drawImage(app.view, 0, 0, fineCols, fineRows)
+      const data = context.getImageData(0, 0, fineCols, fineRows).data
+      const cells = new Array(cols * rows)
+      let any = false
+      for (let row = 0; row < rows; row++) {
+        for (let col = 0; col < cols; col++) {
+          let on = 0
+          for (let sy = 0; sy < MASK_SUB && !on; sy++) {
+            const base = ((row * MASK_SUB + sy) * fineCols + col * MASK_SUB) * 4 + 3
+            for (let sx = 0; sx < MASK_SUB; sx++) {
+              if (data[base + sx * 4] > 1) { on = 1; break }
+            }
+          }
+          cells[row * cols + col] = on
+          if (on) any = true
+        }
+      }
+      // The canvas only covers the pet box, not the whole window, so the host needs its rectangle:
+      // spreading the mask over the full window shifted the region and cut the tail.
+      const rect = app.view.getBoundingClientRect()
+      // An all-transparent sample means the buffer was already gone; keep the region that is in place.
+      if (!any) return
+      const message = { t: 'mask', x: rect.left, y: rect.top, w: rect.width, h: rect.height, cols, rows, cells: cells.join('') }
+      // The host rebuilds its window region from this and every rebuild repaints the window, so an
+      // unchanged mask must not be sent at all.
+      const key = `${message.x}|${message.y}|${message.w}|${message.h}|${message.cols}|${message.rows}|${message.cells}`
+      if (key === maskKey) return
+      maskKey = key
+      sendHost(message)
+    } catch (error) {
+      report('warn', `mask: ${error && error.message || error}`)
+    } finally {
+      maskBusy = false
+    }
+  }
+
+  window.setInterval(sampleTouchMask, 350)
+
+  // ---- right-click menu ---------------------------------------------------
+
+  function closeMenu() {
+    if (els.menu.classList.contains('hidden')) return
+    els.menu.classList.add('hidden')
+    lastHit = ''
+    syncLayout()
+  }
+
+  function openMenu(x, y) {
+    report('info', 'Pet context menu opened')
+    const items = [
+      { key: 'saySomething', run: () => { togglePanel(true); const input = els.panel.querySelector('[data-role="say"]'); if (input) input.focus() } },
+      { key: 'settings', run: () => togglePanel(true) },
+      { key: 'hide', run: () => { sendHost({ t: 'hide' }); api('hidden', {}).catch(() => {}) } },
+      { key: 'quit', run: () => api('quit', {}).catch(() => {}) },
+    ]
+    els.menu.textContent = ''
+    for (const item of items) {
+      const button = document.createElement('button')
+      button.type = 'button'
+      button.textContent = t(item.key)
+      button.setAttribute('role', 'menuitem')
+      button.addEventListener('click', () => { closeMenu(); item.run() })
+      els.menu.appendChild(button)
+    }
+    els.menu.classList.remove('hidden')
+    const width = els.menu.offsetWidth
+    const height = els.menu.offsetHeight
+    const left = clamp(x, 6, Math.max(6, window.innerWidth - width - 6))
+    const top = clamp(y, 6, Math.max(6, window.innerHeight - height - 6))
+    els.menu.style.left = `${left}px`
+    els.menu.style.top = `${top}px`
+    lastHit = ''
+    syncLayout()
+  }
+
+  document.addEventListener('contextmenu', event => {
+    if (panelOpen) return
+    event.preventDefault()
+    if (els.wrap.contains(event.target) || event.target === els.bubble || els.bubble.contains(event.target)) openMenu(event.clientX, event.clientY)
+    else closeMenu()
+  })
+
+  document.addEventListener('pointerdown', event => { if (!els.menu.contains(event.target)) closeMenu() }, true)
+  document.addEventListener('keydown', event => { if (event.key === 'Escape') { closeMenu(); if (panelOpen) togglePanel(false) } })
+
+  // ---- settings panel -----------------------------------------------------
+
+  function togglePanel(open) {
+    if (bridge) {
+      closeMenu()
+      sendHost({ t: open ? 'open-settings' : 'close-settings' })
+      return
+    }
+    panelOpen = open
+    closeMenu()
+    sendHost({ t: 'contextmenu', v: open })
+    sendHost({ t: 'focus', v: open })
+    if (open) {
+      sendHost({ t: 'voices' })
+      renderPanel()
+      els.panel.classList.remove('hidden')
+    } else {
+      els.panel.classList.add('hidden')
+      panelNote = null
+    }
+    lastHit = ''
+    syncLayout()
+  }
+
+  async function save(patch) {
+    try {
+      const next = await api('settings', { patch })
+      applyState(next)
+    } catch (error) {
+      panelNote = { kind: 'err', text: t('saveFailed', { e: error.message }) }
+      if (panelOpen) renderPanel()
+    }
+  }
+
+  function pickFolder(title) {
+    return new Promise(resolve => {
+      const id = `f${++idCounter}`
+      const timer = setTimeout(() => { folderWaiters.delete(id); resolve(null) }, 180000)
+      folderWaiters.set(id, path => { clearTimeout(timer); resolve(path) })
+      if (!sendHost({ t: 'pick-folder', id, title })) { clearTimeout(timer); folderWaiters.delete(id); resolve(null) }
+    })
+  }
+
+  function el(tag, props = {}, children = []) {
+    const node = document.createElement(tag)
+    for (const [key, value] of Object.entries(props)) {
+      if (key === 'class') node.className = value
+      else if (key === 'text') node.textContent = value
+      else if (key.startsWith('on')) node.addEventListener(key.slice(2), value)
+      else if (key === 'dataset') Object.assign(node.dataset, value)
+      else if (value === true) node.setAttribute(key, '')
+      else if (value !== false && value !== undefined && value !== null) node.setAttribute(key, String(value))
+    }
+    for (const child of children) if (child) node.appendChild(child)
+    return node
+  }
+
+  function row(label, control) {
+    return el('div', { class: 'row' }, [el('label', { text: label }), control])
+  }
+
+  function range(value, min, max, step, onChange) {
+    const decimals = String(step).split('.')[1]?.length ?? 0
+    const input = el('input', { type: 'range', min, max, step, value, onchange: event => commit(Number(event.target.value)) })
+    const output = el('output', { class: 'value', text: format(Number(value)) })
+    function format(number) {
+      const digits = decimals > 0 && Number(step) >= 0.1 ? 1 : decimals
+      return digits > 0 ? number.toFixed(digits) : String(Math.round(number))
+    }
+    function commit(next) {
+      output.textContent = format(next)
+      onChange(next)
+    }
+    input.addEventListener('input', () => { output.textContent = format(Number(input.value)) })
+    input.addEventListener('change', () => commit(Number(input.value)))
+    return el('span', { class: 'slider' }, [input, output])
+  }
+
+  function checkbox(value, onChange) {
+    return el('input', { type: 'checkbox', onchange: event => onChange(event.target.checked) })
+  }
+
+  function textField(value, onChange, placeholder) {
+    return el('input', { type: 'text', value: value || '', placeholder: placeholder || '', onchange: event => onChange(event.target.value.trim()) })
+  }
+
+  function select(options, value, onChange) {
+    const node = el('select', { onchange: event => onChange(event.target.value) })
+    for (const option of options) {
+      const item = el('option', { value: option.value, text: option.label })
+      if (option.value === value) item.selected = true
+      node.appendChild(item)
+    }
+    return node
+  }
+
+  function credentialControls(provider) {
+    const zh = cfg.language !== 'en'
+    const label = (chinese, english) => zh ? chinese : english
+    const input = el('input', { type: 'password', autocomplete: 'off', 'aria-label': 'API Key' })
+    const status = el('p', { class: 'note err', role: 'alert', hidden: true })
+    const state = el('span', { class: 'key-state' })
+    const saveKey = el('button', { type: 'button', text: label('保存密钥', 'Save key') })
+    const removeKey = el('button', { type: 'button', text: label('删除密钥', 'Remove key') })
+    input.disabled = saveKey.disabled = removeKey.disabled = true
+    function present(result) {
+      status.hidden = true
+      state.textContent = result.configured ? label('已保存', 'Saved') : label('未设置', 'Not set')
+      input.placeholder = result.configured ? label('已保存；输入新密钥可替换', 'Saved; type a new key to replace it') : ''
+      input.disabled = saveKey.disabled = !result.writable
+      removeKey.disabled = !result.writable || !result.configured
+    }
+    async function update(action) {
+      const secret = input.value
+      input.value = ''
+      input.disabled = saveKey.disabled = removeKey.disabled = true
+      try {
+        present(await api('tts-credential', { provider, action, ...(action === 'set' ? { secret } : {}) }))
+      } catch {
+        status.textContent = label('无法更新凭据，请重试', 'Could not update credential. Try again.')
+        status.hidden = false
+        input.disabled = saveKey.disabled = removeKey.disabled = false
+      }
+    }
+    saveKey.addEventListener('click', () => { if (input.value.trim()) void update('set') })
+    removeKey.addEventListener('click', () => void update('remove'))
+    void update('status')
+    input.id = 'tts-api-key'
+    return el('div', { class: 'field' }, [el('label', { for: input.id }, [el('span', { text: 'API Key' }), state]), input,
+      el('div', { class: 'btns' }, [saveKey, removeKey]), status])
+  }
+
+  // The panel is split into tabs: ten headings down one scroll column made every setting hard to
+  // find. `panelTab` survives a re-render, so saving a value does not jump back to the first tab.
+  let panelTab = 'look'
+  const tabTitles = { look: 'tabLook', bubble: 'tabBubble', sound: 'tabSound', model: 'tabModel', voice: 'tabVoice', api: 'tabApi' }
+
+  function renderPanel() {
+    if (!cfg || !panelOpen) return
+    const body = el('div', { id: 'panel-body' })
+    const header = el('header', {}, [
+      el('span', { text: t('title') }),
+      el('button', { type: 'button', text: t('close'), onclick: () => togglePanel(false) }),
+    ])
+    // Every setting goes into exactly one category panel; `push` appends to whichever is current.
+    const panels = new Map()
+    const order = []
+    let target = body
+    const push = node => target.appendChild(node)
+    const section = (key, title) => {
+      let panel = panels.get(key)
+      if (!panel) {
+        panel = el('div', { class: 'tab-panel', dataset: { tab: key } })
+        panels.set(key, panel)
+        order.push(key)
+        body.appendChild(panel)
+      }
+      target = panel
+      if (title) panel.appendChild(el('h3', { text: title }))
+      return panel
+    }
+
+    // Appearance
+    section('look', t('sAppearance'))
+    push(row(t('scale'), range(cfg.scale, 0.5, 5, 0.05, value => save({ scale: value }))))
+    push(row(t('opacity'), range(cfg.opacity, 0.2, 1, 0.05, value => save({ opacity: value }))))
+    const topmostBox = checkbox(cfg.topmost, value => save({ topmost: value })); topmostBox.checked = !!cfg.topmost
+    push(row(t('topmost'), topmostBox))
+    const clickBox = checkbox(cfg.clickThrough, value => save({ clickThrough: value })); clickBox.checked = !!cfg.clickThrough
+    push(row(t('clickThrough'), clickBox))
+    const offscreenBox = checkbox(cfg.allowOffscreen, value => save({ allowOffscreen: value })); offscreenBox.checked = !!cfg.allowOffscreen
+    push(row(t('allowOffscreen'), offscreenBox))
+
+    // Bubble
+    section('bubble', t('sBubble'))
+    push(row(t('bubbleMaxChars'), el('input', { type: 'number', min: 8, max: 120, value: cfg.bubbleMaxChars, onchange: event => save({ bubbleMaxChars: Number(event.target.value) }) })))
+    push(row(t('bubbleMsPerChar'), el('input', { type: 'number', min: 40, max: 600, step: 10, value: cfg.bubbleMsPerChar, onchange: event => save({ bubbleMsPerChar: Number(event.target.value) }) })))
+    const bubble = cfg.bubble || {}
+    // Output (her speech) and input (the microphone transcript) are placed independently.
+    const speechPlace = bubble.speech || {}
+    const voicePlace = bubble.voice || {}
+    section('bubble', t('sBubbleOut'))
+    push(row(t('bubbleAnchor'), range(speechPlace.anchor ?? 0, -0.5, 1.5, 0.01, value => save({ bubble: { speech: { anchor: value } } }))))
+    push(row(t('bubbleOffsetX'), range(speechPlace.offsetX ?? 0, -400, 400, 1, value => save({ bubble: { speech: { offsetX: value } } }))))
+    push(row(t('bubbleOffsetY'), range(speechPlace.offsetY ?? 0, -400, 400, 1, value => save({ bubble: { speech: { offsetY: value } } }))))
+    section('bubble', t('sBubbleIn'))
+    push(row(t('bubbleAnchor'), range(voicePlace.anchor ?? 0.55, -0.5, 1.5, 0.01, value => save({ bubble: { voice: { anchor: value } } }))))
+    push(row(t('bubbleOffsetX'), range(voicePlace.offsetX ?? 0, -400, 400, 1, value => save({ bubble: { voice: { offsetX: value } } }))))
+    push(row(t('bubbleOffsetY'), range(voicePlace.offsetY ?? 0, -400, 400, 1, value => save({ bubble: { voice: { offsetY: value } } }))))
+    push(row(t('bubbleVoiceMaxChars'), el('input', { type: 'number', min: 20, max: 2000, value: voicePlace.maxChars ?? 100, onchange: event => save({ bubble: { voice: { maxChars: Number(event.target.value) } } }) })))
+    push(row(t('bubbleFontSize'), range(bubble.fontSize ?? 13, 9, 32, 0.5, value => save({ bubble: { fontSize: value } }))))
+    const fonts = [
+      { value: '', label: t('fontDefault') },
+      { value: '"Microsoft YaHei UI", "Microsoft YaHei", sans-serif', label: '微软雅黑' },
+      { value: '"SimSun", "宋体", serif', label: '宋体' },
+      { value: '"KaiTi", "楷体", serif', label: '楷体' },
+      { value: '"Microsoft JhengHei UI", sans-serif', label: '微软正黑' },
+      { value: 'Consolas, "Courier New", monospace', label: 'Consolas' },
+    ]
+    push(row(t('bubbleFont'), select(fonts, bubble.fontFamily || '', value => save({ bubble: { fontFamily: value } }))))
+    push(row(t('bubbleColor'), textField(bubble.color, value => save({ bubble: { color: value } }), '#1c2333')))
+    push(row(t('bubbleBg'), textField(bubble.background, value => save({ bubble: { background: value } }), '#ffffff 或 rgba(...)')))
+
+    // Sound
+    section('sound', t('sSound'))
+    const soundBox = checkbox(cfg.clickSound, value => save({ clickSound: value })); soundBox.checked = !!cfg.clickSound
+    push(row(t('clickSound'), soundBox))
+    push(row(t('soundVolume'), range(cfg.soundVolume, 0, 1, 0.05, value => { save({ soundVolume: value }); playPop(value) })))
+
+    // Voice
+    const tts = cfg.tts || {}
+    section('sound', t('sVoice'))
+    push(row(t('ttsMode'), select([
+      { value: 'off', label: t('ttsOff') }, { value: 'sapi', label: t('ttsSapi') }, { value: 'http', label: t('ttsHttp') },
+      { value: 'minimax', label: 'MiniMax Speech 2.8 Turbo' }, { value: 'azure', label: 'Azure Speech' },
+    ], tts.mode, value => save({ tts: { mode: value } }))))
+    const cloudVoice = tts.mode === 'minimax' || tts.mode === 'azure'
+    if (cloudVoice) push(credentialControls(tts.mode))
+    if (tts.mode === 'sapi') {
+      const voices = [{ value: '', label: t('ttsDefaultVoice') }, ...(state.voices || []).map(voice => ({ value: voice.name, label: `${voice.name} (${voice.culture})` }))]
+      push(row(t('ttsVoice'), select(voices, tts.voice || '', value => save({ tts: { voice: value } }))))
+    }
+    if (tts.mode === 'minimax') {
+      const voiceOptions = [
+        ['female-shaonv', '少女音 female-shaonv'],
+        ['Chinese (Mandarin)_Sweet_Lady', '甜美女声 Sweet_Lady'],
+        ['Chinese (Mandarin)_Warm_Girl', '温柔女声 Warm_Girl'],
+        ['Chinese (Mandarin)_Soft_Girl', '轻软女声 Soft_Girl'],
+      ]
+      push(row(t('ttsVoiceId'), select(
+        [{ value: '', label: t('ttsDefaultVoice') }, ...voiceOptions.map(([value, label]) => ({ value, label }))],
+        tts.voice || '',
+        value => save({ tts: { voice: value } }),
+      )))
+      push(row(t('ttsModel'), textField(tts.model || 'speech-2.8-turbo', value => save({ tts: { model: value } }))))
+      push(row(t('ttsGroupId'), textField(tts.groupId, value => save({ tts: { groupId: value } })), 'GroupId（可留空）'))
+    }
+    if (tts.mode === 'http') {
+      push(el('div', { class: 'field' }, [el('label', { text: t('ttsUrl') }), textField(tts.url, value => save({ tts: { url: value } }), 'https://host/v1/audio/speech')]))
+      push(row(t('ttsModel'), textField(tts.model, value => save({ tts: { model: value } }))))
+      push(row(t('ttsVoiceId'), textField(tts.voice, value => save({ tts: { voice: value } }))))
+      push(row(t('ttsKeyEnv'), textField(tts.apiKeyEnv, value => save({ tts: { apiKeyEnv: value } }))))
+    }
+    if (tts.mode !== 'off') {
+      push(row(t('ttsRate'), range(tts.rate ?? 1, 0.5, 2, 0.05, value => save({ tts: { rate: value } }))))
+      push(row(t('ttsVolume'), range(tts.volume ?? 1, 0, 4, 0.05, value => save({ tts: { volume: value } }))))
+      const tryButton = el('button', { type: 'button', text: busy ? t('ttsTrying') : t('ttsTry'), onclick: async () => {
+        busy = true; renderPanel()
+        const sample = cfg.language === 'en' ? 'Hello, I am Fish with U.' : '你好，我是鱼你一起。'
+        try { await speakChunk({ text: sample }) } catch (error) { panelNote = { kind: 'err', text: t('ttsFailed', { e: error.message }) } }
+        busy = false; renderPanel()
+      } })
+      tryButton.disabled = busy || tts.mode === 'azure'
+      push(el('div', { class: 'btns' }, [tryButton]))
+    }
+
+    // Live2D
+    const info = state.status && state.status.live2d ? state.status.live2d : {}
+    const l2d = cfg.live2d || {}
+    section('model', t('sLive2d'))
+    let statusText = panelNote && typeof panelNote === 'object' ? panelNote.text : panelNote
+    // The settings window never renders the model itself, so the status comes
+    // from the server's resolved paths rather than this page's local renderer.
+    if (!statusText) statusText = live2d.error ? `${t('live2dNone')} (${live2d.error})` : (info.model ? t('loaded', { name: info.modelName || '' }) : t('live2dNone'))
+    push(el('div', { class: `note${live2d.error ? ' err' : ''}`, text: statusText }))
+    if (!info.core) push(el('div', { class: 'note warn', text: t('live2dNeedCore') }))
+    if (info.core && !info.modelUrl) push(el('div', { class: 'note warn', text: t('live2dNeedModel') }))
+    if (info.notice) push(el('div', { class: 'note', text: t('live2dNotice') }))
+
+    const agree = el('label', { class: 'inline' })
+    const agreeBox = checkbox(l2d.accepted, value => save({ live2d: { accepted: value } }))
+    agreeBox.checked = !!l2d.accepted
+    const link = (label, url) => el('a', { href: '#', text: label, onclick: event => { event.preventDefault(); sendHost({ t: 'open-url', url }) } })
+    agree.appendChild(agreeBox)
+    agree.appendChild(el('span', { text: `${t('live2dAgree')} ` }))
+    agree.appendChild(link(t('live2dLicense'), 'https://www.live2d.com/eula/live2d-proprietary-software-license-agreement_en.html'))
+    agree.appendChild(el('span', { text: ' ' }))
+    agree.appendChild(link(t('live2dSample'), 'https://www.live2d.com/eula/live2d-sample-model-terms_en.html'))
+    push(agree)
+
+    const samples = Array.isArray(info.samples) ? info.samples : []
+    let sampleKey = samples.length > 0 ? samples[0].key : ''
+    const sampleSelect = select(samples.map(sample => ({ value: sample.key, label: sample.label })), sampleKey, value => { sampleKey = value })
+    if (samples.length > 0) push(row(t('live2dSamplePick'), sampleSelect))
+    const act = async (what, extra) => {
+      busy = true; panelNote = t('live2dWorking'); renderPanel()
+      try {
+        const result = await api('live2d', { action: what, ...extra })
+        panelNote = result && result.message ? result.message : null
+        if (result && result.state) applyState(result.state)
+      } catch (error) { panelNote = { kind: 'err', text: t('downloadFailed', { e: error.message }) } }
+      busy = false; renderPanel()
+    }
+    const buttons = el('div', { class: 'btns' })
+    const add = (label, handler, primary) => { const button = el('button', { type: 'button', text: label, onclick: handler }); button.disabled = busy || (primary && !l2d.accepted); buttons.appendChild(button) }
+    add(t('live2dDownloadCore'), () => act('download-core'), true)
+    if (samples.length > 0) add(t('live2dDownloadModel'), () => act('download-model', { key: sampleKey }), true)
+    add(t('live2dPickModel'), async () => { const path = await pickFolder(t('pickModelTitle')); if (path) act('use-model', { path }) })
+    add(t('live2dPickCore'), async () => { const path = await pickFolder(t('pickCoreTitle')); if (path) act('use-core', { path }) })
+    add(t('live2dClear'), () => act('clear'))
+    push(buttons)
+    push(row(t('live2dScale'), range(l2d.scale ?? 1, 0.5, 2, 0.05, value => save({ live2d: { scale: value } }))))
+    push(row(t('live2dOffsetY'), range(l2d.offsetY ?? 0, -0.5, 0.5, 0.02, value => save({ live2d: { offsetY: value } }))))
+    const maskBox = checkbox(l2d.touchMask !== false, value => save({ live2d: { touchMask: value } }))
+    maskBox.checked = l2d.touchMask !== false
+    push(row(t('touchMask'), maskBox))
+
+    // Physics
+    const physics = cfg.physics || {}
+    section('model', t('sPhysics'))
+    push(row(t('physSway'), range(physics.swayAmount ?? 9, 0, 30, 0.5, value => save({ physics: { swayAmount: value } }))))
+    push(row(t('physStiffness'), range(physics.swayStiffness ?? 115, 40, 260, 5, value => save({ physics: { swayStiffness: value } }))))
+    push(row(t('physDamping'), range(physics.swayDamping ?? 12, 4, 30, 1, value => save({ physics: { swayDamping: value } }))))
+    push(row(t('physBreath'), range(physics.breath ?? 1, 0, 6, 0.1, value => save({ physics: { breath: value } }))))
+    push(row(t('physDrift'), range(physics.idleSway ?? 1, 0, 3, 0.1, value => save({ physics: { idleSway: value } }))))
+    push(row(t('physGaze'), range(physics.gaze ?? 1, 0, 6, 0.1, value => save({ physics: { gaze: value } }))))
+    push(row(t('physHeadFollow'), range(physics.headFollow ?? 1, 0, 6, 0.1, value => save({ physics: { headFollow: value } }))))
+    push(row(t('physMouth'), range(physics.mouthAmp ?? 0.45, 0, 1, 0.05, value => save({ physics: { mouthAmp: value } }))))
+
+    // Speech input
+    section('voice', t('sVoiceInput'))
+    const voice = cfg.voice || {}
+    const holdBox = checkbox(voice.enabled !== false, value => save({ voice: { enabled: value } }))
+    holdBox.checked = voice.enabled !== false
+    push(row(t('voiceEnabled'), holdBox))
+    // Which conversation a transcript goes to. Without a choice the newest open one wins, which is a
+    // guess: the list is creation order, not what the user has in front of them.
+    const targetSelect = el('select', { onchange: event => save({ voice: { target: event.target.value } }) })
+    const targetOption = (value, label, selected) => {
+      const node = el('option', { value, text: label })
+      if (selected) node.selected = true
+      return node
+    }
+    targetSelect.appendChild(targetOption('', t('voiceTargetAuto'), !voice.target))
+    if (voice.target) targetSelect.appendChild(targetOption(voice.target, t('voiceTargetMissing'), true))
+    targetSelect.disabled = true
+    push(row(t('voiceTarget'), targetSelect))
+    api('sessions', {}).then(result => {
+      if (!panelOpen || !targetSelect.isConnected) return
+      const chosen = voice.target || ''
+      const options = [targetOption('', t('voiceTargetAuto'), !chosen)]
+      for (const session of Array.isArray(result?.sessions) ? result.sessions : []) {
+        const name = session.label || session.id
+        options.push(targetOption(session.id, session.active ? `● ${name}` : name, session.id === chosen))
+      }
+      // A saved target that is no longer open stays visible instead of silently switching to auto.
+      if (chosen && !options.some(option => option.value === chosen)) options.push(targetOption(chosen, t('voiceTargetMissing'), true))
+      targetSelect.replaceChildren(...options)
+      targetSelect.disabled = false
+    }).catch(() => { targetSelect.disabled = false })
+    push(el('div', { class: 'note', text: t('voiceTargetNote') }))
+    // Which microphone is recorded. Empty means whatever Windows calls default, which on some
+    // machines is a loopback device and records the game instead of the player.
+    const deviceSelect = el('select', { onchange: event => save({ voice: { deviceId: event.target.value } }) })
+    const deviceOption = (value, label, selected) => {
+      const node = el('option', { value, text: label })
+      if (selected) node.selected = true
+      return node
+    }
+    const chosenDevice = String(voice.deviceId || '')
+    deviceSelect.appendChild(deviceOption('', t('voiceDeviceAuto'), !chosenDevice))
+    if (chosenDevice) deviceSelect.appendChild(deviceOption(chosenDevice, t('voiceDeviceMissing'), true))
+    deviceSelect.disabled = true
+    push(row(t('voiceDevice'), deviceSelect))
+    const deviceNote = el('div', { class: 'note', text: t('voiceDeviceNote') })
+    push(deviceNote)
+    audioInputs().then(devices => {
+      if (!panelOpen || !deviceSelect.isConnected) return
+      const options = [deviceOption('', t('voiceDeviceAuto'), !chosenDevice)]
+      devices.forEach((device, index) => {
+        const name = device.label || `${t('voiceDeviceN')} ${index + 1}`
+        options.push(deviceOption(device.deviceId, name, device.deviceId === chosenDevice))
+      })
+      if (chosenDevice && !options.some(option => option.value === chosenDevice)) options.push(deviceOption(chosenDevice, t('voiceDeviceMissing'), true))
+      deviceSelect.replaceChildren(...options)
+      deviceSelect.disabled = false
+      // Chromium hides device labels until the origin has been allowed to use the microphone once.
+      if (devices.length && devices.every(device => !device.label)) deviceNote.textContent = t('voiceDeviceHidden')
+    }).catch(() => { deviceSelect.disabled = false })
+    push(row(t('voiceWake'), textField(voice.wakePhrase || '', value => save({ voice: { wakePhrase: value } }), '大肥鱼')))
+    push(row(t('voiceCue'), textField(voice.cue ?? '我在听，你说吧', value => save({ voice: { cue: value } }), '我在听，你说吧')))
+    // What the last transcript actually did. The two delivery paths behave differently in the chat
+    // window, so this line is the quickest way to tell which one ran.
+    const voiceLogs = Array.isArray(state.status && state.status.logs) ? state.status.logs : []
+    const lastSend = [...voiceLogs].reverse().find(line => /voice: (sent|prompt)/.test(line))
+    push(el('div', { class: 'note', text: lastSend ? `${t('voiceLastSend')} ${lastSend.replace(/^\S+\s+\w+\s+/, '')}` : t('voiceLastSendNone') }))
+
+    // Interface
+    section('api', t('sApi'))
+    push(el('div', { class: 'note', text: t('apiNote') }))
+    const sayInput = el('input', { type: 'text', dataset: { role: 'say' }, placeholder: t('saySomething') })
+    sayInput.addEventListener('keydown', event => {
+      if (event.key !== 'Enter' || !sayInput.value.trim()) return
+      api('say', { text: sayInput.value.trim(), interrupt: true }).catch(() => {})
+      sayInput.value = ''
+    })
+    push(el('div', { class: 'field' }, [sayInput]))
+
+    const foot = el('div', { id: 'panel-foot' }, [
+      el('button', { type: 'button', text: t('resetPosition'), onclick: () => api('reset-position', {}).catch(() => {}) }),
+      el('button', { type: 'button', text: t('hide'), onclick: () => { togglePanel(false); sendHost({ t: 'hide' }); api('hidden', {}).catch(() => {}) } }),
+      el('button', { type: 'button', class: 'primary', text: t('apply'), onclick: () => togglePanel(false) }),
+    ])
+
+    // One tab per category; only the selected panel is on screen.
+    const tabs = el('div', { id: 'panel-tabs', role: 'tablist' })
+    for (const key of order) {
+      const button = el('button', { type: 'button', role: 'tab', dataset: { tab: key }, text: t(tabTitles[key] || key) })
+      button.addEventListener('click', () => { selectTab(key); body.scrollTop = 0 })
+      tabs.appendChild(button)
+    }
+    function selectTab(key) {
+      panelTab = key
+      for (const [name, panel] of panels) panel.hidden = name !== key
+      for (const button of tabs.children) button.setAttribute('aria-selected', String(button.dataset.tab === key))
+    }
+    selectTab(panels.has(panelTab) ? panelTab : (order[0] || 'look'))
+
+    const scrollTop = els.panel.querySelector('#panel-body')?.scrollTop ?? 0
+    els.panel.replaceChildren(...(settingsWindow ? [tabs, body, foot] : [header, tabs, body, foot]))
+    body.scrollTop = scrollTop
+  }
+
+  // ---- boot ---------------------------------------------------------------
+
+  function clamp(value, min, max) {
+    return Math.min(max, Math.max(min, value))
+  }
+
+  // Eyes follow the pointer a little.
+  document.addEventListener('pointermove', event => {
+    const rect = els.wrap.getBoundingClientRect()
+    const nx = clamp((event.clientX - (rect.left + rect.width / 2)) / (rect.width || 1), -1, 1)
+    const ny = clamp((event.clientY - (rect.top + rect.height / 2)) / (rect.height || 1), -1, 1)
+    els.sprite.style.setProperty('--look-x', nx.toFixed(3))
+    els.sprite.style.setProperty('--look-y', ny.toFixed(3))
+  })
+
+  if (settingsWindow) {
+    document.getElementById('stage').classList.add('hidden')
+  } else {
+    mountSprite()
+    sendHost({ t: 'contextmenu', v: false })
+    api('hello', { userAgent: navigator.userAgent, webgl: !!document.createElement('canvas').getContext('webgl'), viewport: `${window.innerWidth}x${window.innerHeight}@${window.devicePixelRatio}` }).catch(() => {})
+  }
+  api('state').then(next => { applyState(next); layoutPet(); reportHostInfo() }).catch(error => report('error', `state: ${error.message}`))
+  connectEvents()
+})()

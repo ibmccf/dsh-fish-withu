@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Fish with U",
+    "description": "Puts a draggable pet outside the DSH window: always on top, talking in speech bubbles, listening while you hold it, and optionally showing your own Live2D model. Type /desktop-pet <text> or call the pet_say tool to make her talk; long text is split and queued. Right-click the pet for settings: size, always-on-top, mouse pass-through, click sound, offline/HTTP voice and Live2D. Windows only; this plugin does not bundle the Live2D SDK, Cubism Core or any model — those are downloaded by the user after accepting Live2D's terms."
+  }
+}

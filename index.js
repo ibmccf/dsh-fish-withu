@@ -1,0 +1,670 @@
+// Fish with U (dsh-fish-withu) — Host half.
+//
+// The plugin serves the pet page on a loopback HTTP server, runs a small native
+// window host (WebView2) that shows it on top of the desktop, and exposes one
+// operation — "say" — to the agent (tool), to humans (slash command) and to the
+// pet page itself.
+import { randomBytes } from 'node:crypto'
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { Config, mergeConfig, readConfig } from './lib/config.js'
+import { ensureHelper, resolveDataDir, runUnzip, startHelper } from './lib/helper.js'
+import { Live2d } from './lib/live2d.js'
+import { createPetServer } from './lib/server.js'
+import { plainText, splitText } from './lib/text.js'
+
+export const name = 'fish-withu'
+export { Config }
+
+export function apply(ctx, config) {
+  const packageDir = path.dirname(fileURLToPath(import.meta.url))
+  const assetsDir = path.join(packageDir, 'assets')
+  const dataDir = resolveDataDir()
+  const positionFile = path.join(dataDir, 'position.json')
+  let positionWrite = Promise.resolve()
+  function persistPosition(position) {
+    const temporary = `${positionFile}.${process.pid}.tmp`
+    positionWrite = positionWrite.catch(() => {}).then(async () => {
+      if (position === null) return rm(positionFile, { force: true })
+      await writeFile(temporary, JSON.stringify(position), 'utf8')
+      await rename(temporary, positionFile)
+    })
+    return positionWrite
+  }
+  const token = randomBytes(24).toString('hex')
+  const runtime = {
+    snapshot: readConfig(config),
+    stopped: false,
+    server: null,
+    helper: null,
+    executable: null,
+    ready: false,
+    pageReady: false,
+    voices: [],
+    error: '',
+    starting: null,
+    says: 0,
+  }
+  const live2d = new Live2d(dataDir, { unzip: (source, destination) => runUnzip(runtime.executable, source, destination) })
+
+  const recentLogs = []
+  const log = (level, message) => {
+    recentLogs.push(`${new Date().toISOString().slice(11, 19)} ${level} ${message}`)
+    if (recentLogs.length > 40) recentLogs.shift()
+    try {
+      const logger = typeof ctx.logger === 'function' ? ctx.logger('fish-withu') : null
+      if (logger && typeof logger[level] === 'function') { logger[level](message); return }
+    } catch { /* fall through to the console */ }
+    if (level === 'error' || level === 'warn') console[level](`[fish-withu] ${message}`)
+  }
+
+  const state = () => ({
+    config: runtime.snapshot,
+    status: {
+      platform: process.platform,
+      running: runtime.helper !== null,
+      ready: runtime.ready,
+      error: runtime.error,
+      persisted: true,
+      voices: runtime.voices,
+      live2d: live2d.info,
+      pageReady: runtime.pageReady,
+      logs: recentLogs.slice(-20),
+    },
+  })
+  const broadcast = (event, data) => runtime.server?.broadcast(event, data)
+  const broadcastState = () => broadcast('state', state())
+
+  // ---- settings -----------------------------------------------------------
+
+  const settingsFile = path.join(dataDir, 'settings.json')
+  let localSettings = {}
+  const effectiveSettings = overrides => {
+    const base = readConfig(config)
+    if (base.position.x === null) delete base.position.x
+    if (base.position.y === null) delete base.position.y
+    return readConfig(Config(mergeConfig(base, overrides)))
+  }
+  let settingsWrite = readFile(settingsFile, 'utf8').then(text => {
+    const saved = JSON.parse(text)
+    const next = effectiveSettings(saved)
+    localSettings = saved
+    runtime.snapshot = next
+  }).catch(error => {
+    if (error.code !== 'ENOENT') log('warn', `settings load failed: ${error.message}`)
+  })
+
+  const refreshConfig = () => {
+    const previous = runtime.snapshot
+    runtime.snapshot = effectiveSettings(localSettings)
+    if (previous.topmost !== runtime.snapshot.topmost) runtime.helper?.send({ t: 'topmost', v: runtime.snapshot.topmost })
+    if (previous.clickThrough !== runtime.snapshot.clickThrough) runtime.helper?.send({ t: 'clickthrough', v: runtime.snapshot.clickThrough })
+    if (previous.allowOffscreen !== runtime.snapshot.allowOffscreen) runtime.helper?.send({ t: 'offscreen', v: runtime.snapshot.allowOffscreen })
+    broadcastState()
+  }
+
+  const saveSettings = async patch => {
+    const operation = settingsWrite.catch(() => {}).then(async () => {
+      const next = mergeConfig(structuredClone(localSettings), patch)
+      effectiveSettings(next)
+      const temporary = `${settingsFile}.${process.pid}.tmp`
+      await mkdir(dataDir, { recursive: true })
+      await writeFile(temporary, JSON.stringify(next), 'utf8')
+      await rename(temporary, settingsFile)
+      localSettings = next
+      refreshConfig()
+      return state()
+    })
+    settingsWrite = operation
+    return operation
+  }
+
+  const refreshLive2d = async () => {
+    await live2d.refresh(runtime.snapshot)
+    broadcastState()
+  }
+
+  ctx.on('loader/volatile-update', () => {
+    refreshConfig()
+    void refreshLive2d().catch(() => {})
+  })
+
+  // ---- window lifecycle ---------------------------------------------------
+
+  const start = () => {
+    if (runtime.stopped) return Promise.resolve()
+    if (runtime.starting) return runtime.starting
+    runtime.starting = (async () => {
+      try {
+        runtime.error = ''
+        await settingsWrite.catch(() => {})
+        await mkdir(dataDir, { recursive: true })
+        if (!runtime.server) runtime.server = await createPetServer({ assetsDir, token, handlers, log })
+        if (!runtime.executable) runtime.executable = await ensureHelper(packageDir, dataDir)
+        if (runtime.helper) { runtime.helper.send({ t: 'show' }); return }
+        const saved = await readFile(positionFile, 'utf8').then(JSON.parse).catch(() => null)
+        const { x, y } = saved ?? runtime.snapshot.position
+        const args = [
+          '--url', `${runtime.server.url}?token=${token}`,
+          '--data', dataDir,
+          '--topmost', runtime.snapshot.topmost ? '1' : '0',
+          '--clickthrough', runtime.snapshot.clickThrough ? '1' : '0',
+          '--offscreen', runtime.snapshot.allowOffscreen ? '1' : '0',
+        ]
+        args.push('--w', '480', '--h', '560')
+        if (Number.isFinite(x) && Number.isFinite(y)) args.push('--x', String(x), '--y', String(y))
+        if (process.env.DSH_DESKTOP_PET_DEVTOOLS === '1') args.push('--devtools', '1')
+        runtime.ready = false
+        runtime.pageReady = false
+        if (runtime.stopped) return
+        const helper = startHelper({
+          executable: runtime.executable,
+          args,
+          cwd: dataDir,
+          onEvent: event => { if (runtime.helper === helper) onHelperEvent(event) },
+          onExit: (code, signal) => { if (runtime.helper === helper) onHelperExit(code, signal) },
+        })
+        runtime.helper = helper
+      } catch (error) {
+        runtime.error = String(error && error.message || error)
+        log('error', `could not start the pet window: ${runtime.error}`)
+        broadcastState()
+      } finally {
+        runtime.starting = null
+      }
+    })()
+    return runtime.starting
+  }
+
+  const onHelperEvent = event => {
+    switch (event.t) {
+      case 'ready':
+        runtime.ready = true
+        runtime.helper?.send({ t: 'voices' })
+        broadcastState()
+        break
+      case 'voices':
+        runtime.voices = Array.isArray(event.v) ? event.v : []
+        broadcastState()
+        break
+      case 'host-info':
+        log('info', `host window ${Math.round(event.w)}x${Math.round(event.h)} dpi=${event.dpi} webview=${event.web}`)
+        break
+      case 'moved':
+        rememberPosition(event.x, event.y)
+        break
+      case 'fatal':
+        runtime.error = String(event.m ?? 'the pet window host failed')
+        log('error', runtime.error)
+        broadcastState()
+        break
+      case 'log':
+        log(event.level === 'error' ? 'error' : event.level === 'warn' ? 'warn' : 'info', String(event.m ?? ''))
+        break
+      default:
+        break
+    }
+  }
+
+  const onHelperExit = (code, signal) => {
+    runtime.helper = null
+    runtime.ready = false
+    broadcastState()
+    if (!runtime.stopped) log('warn', `the pet window closed (code ${code ?? 'null'}, signal ${signal ?? 'none'})`)
+  }
+
+  const stopHelper = () => {
+    const helper = runtime.helper
+    runtime.helper = null
+    runtime.ready = false
+    helper?.stop()
+    broadcastState()
+  }
+
+  const rememberPosition = (x, y) => {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return
+    void persistPosition({ x, y }).catch(error => log('warn', `position not saved: ${error.message}`))
+  }
+
+  // ---- say ----------------------------------------------------------------
+
+  /**
+   * Show text in the pet's bubble. Long text is split into bubbles that are
+   * displayed one after another.
+   */
+  const say = async (text, options = {}) => {
+    const clean = plainText(text)
+    if (!clean) return { id: 0, chunks: 0, dropped: 0, shown: false }
+    await start()
+    if (runtime.error) throw new Error(runtime.error)
+    await waitForPage()
+    const pieces = splitText(clean, runtime.snapshot.bubbleMaxChars)
+    const kept = pieces.slice(0, runtime.snapshot.queueMax)
+    const id = ++runtime.says
+    broadcast('say', {
+      id,
+      interrupt: options.interrupt === true,
+      chunks: kept.map((piece, index) => ({ id: `${id}-${index}`, text: piece })),
+    })
+    return { id, chunks: kept.length, dropped: pieces.length - kept.length, shown: true }
+  }
+
+  async function waitForPage() {
+    const deadline = Date.now() + 12000
+    // A stale event stream from a previous window keeps `connected` true, so
+    // wait for this window's own hello before speaking into nothing.
+    while (!runtime.pageReady) {
+      if (runtime.error) throw new Error(runtime.error)
+      if (runtime.stopped || !runtime.helper || Date.now() >= deadline) throw new Error('桌宠页面未连接')
+      await new Promise(resolve => setTimeout(resolve, 100))
+    }
+  }
+
+  const clear = () => broadcast('clear', {})
+
+  // ---- HTTP API used by the pet page --------------------------------------
+
+  const httpVoice = async body => {
+    const tts = runtime.snapshot.tts
+    if (tts.mode === 'minimax') return minimaxSpeech(body.text)
+    if (tts.mode === 'azure') throw new Error('Azure Speech synthesis is not wired up yet')
+    if (tts.mode !== 'http' || !tts.url) throw new Error('HTTP voice is not configured')
+    let url
+    try { url = new URL(tts.url) } catch { throw new Error('The voice endpoint URL is invalid') }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('The voice endpoint must use http or https')
+    const headers = { 'content-type': 'application/json' }
+    const key = tts.apiKeyEnv ? process.env[tts.apiKeyEnv] : undefined
+    if (key) headers.authorization = `Bearer ${key}`
+    const response = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        model: tts.model || 'tts-1',
+        input: String(body.text ?? '').slice(0, 2000),
+        voice: tts.voice || 'alloy',
+        speed: Number(tts.rate) || 1,
+        response_format: 'mp3',
+      }),
+      signal: AbortSignal.timeout(30000),
+    })
+    if (!response.ok) throw new Error(`The voice endpoint returned HTTP ${response.status}`)
+    return { __binary: Buffer.from(await response.arrayBuffer()), contentType: response.headers.get('content-type') ?? 'audio/mpeg' }
+  }
+
+  async function providerKey(provider) {
+    const store = ctx.get('credentials')
+    if (!store) throw new Error('The credential store is unavailable')
+    // The package used to be called dsh-desktop-pet. New keys are written under the new name, but
+    // keep reading the old record so an upgraded install does not lose its TTS key.
+    const record = await store.readRecord(`dsh-fish-withu/tts-${provider}`)
+      ?? await store.readRecord(`dsh-desktop-pet/tts-${provider}`)
+    const key = record && record.kind === 'api-key' ? record.key : undefined
+    if (!key) throw new Error('No API key is stored for this provider')
+    return key
+  }
+
+  async function minimaxSpeech(text) {
+    const tts = runtime.snapshot.tts
+    const key = await providerKey('minimax')
+    const voice = tts.voice || 'female-shaonv'
+    const endpoint = `https://api.minimaxi.com/v1/t2a_v2${tts.groupId ? `?GroupId=${encodeURIComponent(tts.groupId)}` : ''}`
+    const model = !tts.model || tts.model === 'tts-1' ? 'speech-2.8-turbo' : tts.model
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model,
+        text: String(text).slice(0, 2000),
+        stream: false,
+        language_boost: 'auto',
+        voice_setting: { voice_id: voice, speed: Number(tts.rate) || 1, vol: 1, pitch: 0 },
+        audio_setting: { sample_rate: 32000, bitrate: 128000, format: 'mp3', channel: 1 },
+      }),
+      signal: AbortSignal.timeout(30000),
+    })
+    const payload = await response.json().catch(() => null)
+    if (!response.ok) throw new Error(`MiniMax returned HTTP ${response.status}`)
+    if (payload?.base_resp?.status_code) throw new Error(`MiniMax: ${payload.base_resp.status_msg || payload.base_resp.status_code}`)
+    const hex = payload?.data?.audio
+    if (!hex) throw new Error('MiniMax returned no audio')
+    return { __binary: Buffer.from(hex, 'hex'), contentType: 'audio/mpeg' }
+  }
+  const providers = new Set(['minimax', 'azure'])
+  async function ttsCredential(body) {
+    if (!providers.has(body?.provider)) throw new Error('Unknown speech provider')
+    const store = ctx.get('credentials')
+    if (!store) return { configured: false, writable: false }
+    const key = `dsh-fish-withu/tts-${body.provider}`
+    try {
+      if (body.action === 'set') {
+        const secret = typeof body.secret === 'string' ? body.secret.trim() : ''
+        if (!secret || secret.length > 4096 || /\s/.test(secret)) throw new Error('Invalid key')
+        await store.modifyRecord(key, async () => ({ kind: 'api-key', key: secret }))
+      } else if (body.action === 'remove') await store.deleteRecord(key)
+      else if (body.action !== 'status') throw new Error('Unknown credential action')
+      const { configured, writable } = await store.describeRecord(key)
+      return { configured, writable }
+    } catch {
+      throw new Error('Could not manage speech credentials')
+    }
+  }
+
+  // ---- push-to-talk ------------------------------------------------------
+
+  /** A live session's header meta, or null when the session store cannot answer. */
+  function sessionMeta(agent) {
+    try { return ctx.get('sessions')?.get?.(agent.id)?.meta ?? null } catch { return null }
+  }
+
+  /**
+   * Live root (non-subagent) conversations, oldest first. A subagent's session carries
+   * `origin: 'subagent'`; the Agent object itself has no parent link, which is why the old
+   * `agent.parent` check never filtered anything and a delegate could win the "newest" pick.
+   */
+  function rootAgents() {
+    let agents = null
+    try { agents = ctx.get('agents') } catch { agents = null }
+    if (!agents || typeof agents.list !== 'function') return { agents: null, roots: [] }
+    const roots = []
+    for (const entry of agents.list() || []) {
+      const agent = entry?.agent ?? entry
+      if (!agent || !agent.id) continue
+      const meta = sessionMeta(agent)
+      if (meta && (meta.origin === 'subagent' || Number(meta.delegationDepth ?? 0) > 0)) continue
+      roots.push(agent)
+    }
+    roots.sort((a, b) => Number(sessionMeta(a)?.createdAt ?? 0) - Number(sessionMeta(b)?.createdAt ?? 0))
+    return { agents, roots }
+  }
+
+  /** The title service folds a projection state, not a bare string; accept either shape. */
+  function titleText(value) {
+    if (typeof value === 'string') return value.trim()
+    if (value && typeof value === 'object') {
+      for (const key of ['title', 'text', 'value']) if (typeof value[key] === 'string') return value[key].trim()
+    }
+    return ''
+  }
+
+  /** Human label for one conversation: workspace folder plus its title (or the head of its id). */
+  function conversationLabel(agent, meta) {
+    const head = String(agent.id ?? '').slice(0, 8)
+    let title = ''
+    try { title = titleText(ctx.get('sessionTitle')?.get?.(ctx.get('sessions')?.get?.(agent.id))) } catch { title = '' }
+    const cwd = String(meta?.cwd ?? '').replace(/[\\/]+$/, '')
+    const workspace = cwd.split(/[\\/]/).pop() || ''
+    const name = title || head
+    // Several workspaces can hold a conversation with the same title, so the folder comes first.
+    return workspace ? `${workspace} · ${name}` : name
+  }
+
+  function conversations() {
+    const { roots } = rootAgents()
+    const items = []
+    for (const agent of roots) {
+      const id = String(agent.id ?? '')
+      if (!id) continue
+      const meta = sessionMeta(agent)
+      items.push({ id, label: conversationLabel(agent, meta), active: id === lastActiveId, createdAt: Number(meta?.createdAt ?? 0) })
+    }
+    // Newest first in the picker; the auto pick uses its own ordering below.
+    items.sort((a, b) => b.createdAt - a.createdAt)
+    return { sessions: items.map(item => ({ id: item.id, label: item.label, active: item.active })) }
+  }
+
+  /**
+   * The conversation the user is most likely looking at: the one that most recently took a user
+   * message. Creation order answers a different question — a session from another workspace is
+   * created all the time, which is how speech kept landing in the wrong one.
+   */
+  let lastActiveId = ''
+  try {
+    ctx.on('agent/inbox/claimed', payload => {
+      const id = String(payload?.agent?.id ?? '')
+      if (id) lastActiveId = id
+    })
+  } catch { /* hosts without the agent event feed fall back to creation order */ }
+
+  async function deliver(agent, text) {
+    // The chat view reconciles incoming `user/message` events by the request id the *client* minted,
+    // so a message injected straight into the agent shows up to the model but never as a user bubble.
+    // Going through the session controller's prompt path — the same one the input box uses — carries
+    // that id, so the transcript draws it like anything the user typed.
+    let controller = null
+    try { controller = ctx.get('sessionController') } catch { controller = null }
+    if (controller && typeof controller.prompt === 'function') {
+      try {
+        await controller.prompt({
+          requestId: `pet-voice-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          sessionId: agent.id,
+          mode: 'queue',
+          content: [{ type: 'text', text }],
+        }, AbortSignal.timeout(60000))
+        log('info', `voice: sent through the session controller to ${String(agent.id ?? '').slice(0, 8)}`)
+        return { ok: true }
+      } catch (error) {
+        log('warn', `voice: prompt path failed, falling back to followup: ${error && error.message || error}`)
+      }
+    }
+    try {
+      await agent.followup({ content: [{ type: 'text', text }], source: { kind: 'user' } })
+      log('info', `voice: sent with followup to ${String(agent.id ?? '').slice(0, 8)} (no session controller)`)
+      return { ok: true }
+    } catch (error) {
+      log('warn', `voice: could not reach the conversation: ${error.message}`)
+      return { ok: false, reason: String(error.message || error) }
+    }
+  }
+
+  /**
+   * Queue a spoken sentence as the user's next message. The conversation is the one chosen in the
+   * settings; with no choice it is the newest root conversation. It never falls through to another
+   * conversation: sending a sentence somewhere the user did not pick is worse than a clear failure.
+   */
+  async function submitTranscript(text) {
+    const { agents, roots } = rootAgents()
+    if (!agents) return { ok: false, reason: '没有 agent 服务' }
+    if (!roots.length) return { ok: false, reason: '当前没有打开的会话' }
+    const target = String((runtime.snapshot.voice || {}).target || '').trim()
+    if (target) {
+      const match = roots.find(agent => String(agent.id ?? '') === target)
+      if (!match) return { ok: false, reason: '选定的会话已关闭，请在设置里重选' }
+      return deliver(match, text)
+    }
+    const preferred = roots.find(agent => String(agent.id ?? '') === lastActiveId)
+    return deliver(preferred || roots[roots.length - 1], text)
+  }
+
+  /** Turn one recorded WAV into text and, unless disabled, into a user message. */
+  async function transcribeVoice(wav) {
+    if (!Buffer.isBuffer(wav) || wav.length < 2048) throw new Error('录音太短，按住再说一次')
+    const speech = ctx.get('speechToText')
+    if (!speech) throw new Error('语音识别没有启用：在插件面板里启用 Voice Input')
+    const settings = runtime.snapshot.voice || {}
+    const spec = speech.resolve({ audio: new Uint8Array(wav), language: settings.language || 'zh' })
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 60000)
+    let transcript
+    try { transcript = await speech.transcribe(spec, controller.signal) }
+    finally { clearTimeout(timer) }
+    const text = String(transcript?.text ?? '').trim()
+    const seconds = Number(transcript?.audioSeconds ?? 0)
+    if (!text) return { text: '', submitted: false, seconds, reason: '没听清' }
+    if (settings.autoSubmit === false) return { text, submitted: false, seconds, reason: '自动提交已关闭' }
+    const sent = await submitTranscript(text)
+    return { text, submitted: sent.ok, seconds, reason: sent.reason || '' }
+  }
+
+  /** Recognise without submitting: the page decides whether a wake phrase was heard. */
+  async function transcribeOnly(wav) {
+    if (!Buffer.isBuffer(wav) || wav.length < 2048) return { text: '' }
+    const speech = ctx.get('speechToText')
+    if (!speech) return { text: '' }
+    const settings = runtime.snapshot.voice || {}
+    const spec = speech.resolve({ audio: new Uint8Array(wav), language: settings.language || 'zh' })
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 30000)
+    try {
+      const transcript = await speech.transcribe(spec, controller.signal)
+      return { text: String(transcript?.text ?? '').trim() }
+    } catch {
+      return { text: '' }
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  /** Submit text the recogniser already produced (the wake-word path). */
+  async function submitText(body) {
+    const text = String(body?.text ?? '').trim()
+    if (!text) return { submitted: false, reason: '没有内容' }
+    const sent = await submitTranscript(text)
+    return { submitted: sent.ok, reason: sent.reason || '' }
+  }
+
+  const handlers = {
+    'tts-credential': ttsCredential,
+    state: () => state(),
+    hello: body => { runtime.pageReady = true; log('info', `pet page connected (webgl=${body.webgl === true} viewport=${body.viewport ?? '?'})`); return { ok: true } },
+    say: body => say(body.text, { interrupt: body.interrupt === true }),
+    clear: () => { clear(); return { ok: true } },
+    click: () => ({ ok: true }),
+    moved: body => { rememberPosition(Number(body.x), Number(body.y)); return { ok: true } },
+    settings: body => saveSettings(body.patch ?? {}),
+    hidden: () => ({ ok: true }),
+    quit: () => { stopHelper(); return { ok: true } },
+    'reset-position': async () => {
+      await saveSettings({ position: { x: undefined, y: undefined } })
+      await persistPosition(null)
+      runtime.helper?.send({ t: 'reset' })
+      return state()
+    },
+    log: body => { log(body.level === 'error' ? 'error' : body.level === 'warn' ? 'warn' : 'info', String(body.m ?? '')); return { ok: true } },
+    voice: transcribeVoice,
+    wake: transcribeOnly,
+    'voice-text': submitText,
+    sessions: () => conversations(),
+    tts: httpVoice,
+    live2d: async body => {
+      const result = await live2d.run(String(body.action ?? ''), body, {
+        save: saveSettings,
+        requireAccepted: () => {
+          if (!runtime.snapshot.live2d.accepted) throw new Error('Please accept the Live2D licence terms first')
+        },
+      })
+      await refreshLive2d()
+      return { ...result, state: state() }
+    },
+  }
+  handlers.live2d.coreFile = () => live2d.coreFile()
+  handlers.live2d.modelDir = () => live2d.modelDir()
+
+  // ---- agent tool and slash command ---------------------------------------
+
+  const tool = {
+    name: 'pet_say',
+    description: 'Show a short message in the Fish with U pet\'s speech bubble, and speak it when the pet\'s voice is enabled. '
+      + 'Long text is split into several bubbles shown one after another. '
+      + 'Use it when the user asks the pet to say something or wants a brief heads-up on the desktop; do not use it for long explanations.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        text: { type: 'string', description: 'What the pet should show. Plain text; Markdown is reduced to its words.' },
+        interrupt: { type: 'boolean', description: 'Replace what the pet is currently showing instead of queueing after it.' },
+      },
+      required: ['text'],
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          shown: { type: 'boolean' },
+          chunks: { type: 'integer' },
+          dropped: { type: 'integer' },
+        },
+        required: ['shown', 'chunks', 'dropped'],
+      },
+      render: (_args, value) => [{
+        type: 'text',
+        text: value.shown ? `The pet shows ${value.chunks} bubble(s)${value.dropped > 0 ? `; ${value.dropped} more were dropped by the queue limit` : ''}.` : 'There was nothing to show.',
+      }],
+    },
+    async execute(args) {
+      const text = typeof args?.text === 'string' ? args.text.trim() : ''
+      if (!text) throw new Error('pet_say requires non-empty text')
+      const result = await say(text, { interrupt: args?.interrupt === true })
+      return { shown: result.shown, chunks: result.chunks, dropped: result.dropped }
+    },
+  }
+
+  const commandHandler = async invocation => {
+    const raw = invocation.rawInput.trim()
+    const word = raw.split(/\s+/)[0]?.toLowerCase() ?? ''
+    try {
+      switch (word) {
+        case '':
+          return { kind: 'error', text: 'Usage: /desktop-pet <text> | show | hide | clear | status | settings' }
+        case 'show':
+          await start()
+          if (runtime.error) throw new Error(runtime.error)
+          return { kind: 'success', text: 'The pet window is shown.' }
+        case 'hide':
+          runtime.helper?.send({ t: 'hide' })
+          return { kind: 'success', text: 'The pet window is hidden. Use /desktop-pet show to bring it back.' }
+        case 'clear':
+          clear()
+          return { kind: 'success', text: 'The bubble queue is cleared.' }
+        case 'settings':
+          await start()
+          if (runtime.error) throw new Error(runtime.error)
+          await waitForPage()
+          runtime.helper?.send({ t: 'clickthrough', v: false })
+          broadcast('effect', { name: 'open-settings' })
+          return { kind: 'success', text: 'The pet settings panel is open.' }
+        case 'status': {
+          const current = state()
+          const model = current.status.live2d.model ? current.status.live2d.modelName : 'built-in'
+          return {
+            kind: 'success',
+            text: `running=${current.status.running} ready=${current.status.ready} model=${model} voice=${current.config.tts.mode}`
+              + (current.status.error ? ` error=${current.status.error}` : ''),
+          }
+        }
+        default: {
+          const result = await say(raw)
+          return { kind: 'success', text: `The pet shows ${result.chunks} bubble(s).` }
+        }
+      }
+    } catch (error) {
+      return { kind: 'error', text: String(error && error.message || error) }
+    }
+  }
+
+  ctx.effect(() => ctx.inject(['tools'], child => child.tools.register(tool)), 'fish-withu tool')
+  ctx.effect(() => ctx.inject(['commands'], child => child.commands.register({
+    name: 'desktop-pet',
+    description: 'Show text in the Fish with U bubble (or: show, hide, clear, status, settings)',
+    input: { hint: '<text> | show | hide | clear | status | settings' },
+    handler: commandHandler,
+  })), 'fish-withu command')
+
+  // ---- lifecycle ----------------------------------------------------------
+
+  ctx.effect(() => {
+    void settingsWrite.then(async () => {
+      if (runtime.stopped) return
+      await refreshLive2d()
+      if (runtime.snapshot.enabled) await start()
+    }).catch(error => log('warn', `pet initialization failed: ${error.message}`))
+    return async () => {
+      runtime.stopped = true
+      runtime.helper?.stop()
+      runtime.helper = null
+      await Promise.allSettled([positionWrite, runtime.starting])
+      await runtime.server?.close()
+    }
+  }, 'fish-withu window')
+}

@@ -1,0 +1,62 @@
+# NOTICE
+
+鱼你一起 / dsh-fish-withu 以 [MIT](LICENSE) 许可发布。
+
+本文件说明三类不属于本项目版权的内容：随仓库分发的第三方组件、运行时会用到但不随仓库分发的
+Live2D 内容，以及调研时参考过思路、但没有复制代码或素材的项目。
+
+## 一、随仓库分发的第三方组件
+
+| 组件 | 版本 | 许可 | 文件 |
+|---|---|---|---|
+| Microsoft.Web.WebView2 SDK（.NET 程序集与加载器） | 1.0.4370.26 | BSD-style Microsoft 许可 | `helper/Microsoft.Web.WebView2.Core.dll`、`helper/Microsoft.Web.WebView2.Wpf.dll`、`helper/WebView2Loader.dll`、`helper/LICENSE-WebView2.txt`、`helper/NOTICE-WebView2.txt` |
+| [pixi.js](https://github.com/pixijs/pixijs) | 6.5.10 | MIT | `assets/vendor/pixi.min.js`、`assets/vendor/LICENSE-pixi.js.txt` |
+| [pixi-live2d-display](https://github.com/guansss/pixi-live2d-display) | 0.4.0（Cubism 4 构建；本项目使用自定义构建） | MIT，Copyright (c) 2020 Guan | `assets/vendor/pixi-live2d-display.js`、`assets/vendor/LICENSE-pixi-live2d-display.txt` |
+
+WebView2 Runtime 本身由 Windows 或用户安装，不属于本包。
+
+`pixi-live2d-display` 是 MIT 许可的第三方 Live2D 渲染封装，**不是** Live2D 官方的 Cubism SDK。
+它运行时需要用户自行提供 Cubism Core（见下一节）。
+
+## 二、Live2D：不随仓库分发
+
+本项目**不包含**以下内容，也不授予任何相关权利：
+
+- **Live2D Cubism SDK / Cubism Core**（`live2dcubismcore.min.js` 等）。Cubism Core 由用户在设置面板
+  阅读并同意 Live2D 条款后，从 Live2D 官方站点下载：
+  <https://cubism.live2d.com/sdk-web/core/05/live2dcubismcore.min.js>
+- **Live2D 模型与角色素材**（`.model3.json`、`.moc3`、贴图、动作、表情等）。
+- **角色「大肥鱼」**：模型与角色设定的权利归其作者（神宫凉子，B 站
+  <https://www.bilibili.com/video/BV1KmxY66EZ3/>）。如果你使用该角色，请按作者公布的方式使用其设定
+  （CC BY-NC-SA 4.0，署名 + 非商业 + 相同方式共享）；模型文件不得随本仓库二次分发。
+
+Live2D 的许可与使用条款以官方页面为准：
+
+- [Live2D Proprietary Software License Agreement](https://www.live2d.com/eula/live2d-proprietary-software-license-agreement_en.html)
+- [Live2D Free Material License Agreement](https://www.live2d.com/eula/live2d-free-material-license-agreement_en.html)
+- [Live2D Sample Model Terms of Use](https://www.live2d.com/eula/live2d-sample-model-terms_en.html)
+
+Live2D 是 Live2D Inc. 的商标。即使取得本仓库代码的授权，模型、角色和 Cubism SDK 仍可能需要
+各自权利人的单独许可；公开分发带模型的桌宠前，请先确认 Live2D 的 publication license 要求。
+
+## 三、调研参考（借鉴思路，未复制代码）
+
+以下项目在 2026-12-09 的工程调研中被阅读。相关功能都在本仓库中独立实现，**没有复制**它们的
+源代码、台词、音频、模型或美术素材；它们的许可也不覆盖本仓库。
+
+| 项目 | 许可 | 关系 |
+|---|---|---|
+| [Rockau/DeepFish-desktop-pet](https://github.com/Rockau/DeepFish-desktop-pet) | PolyForm Noncommercial 1.0.0（源码公开，非 OSI 开源） | 调研对象：身体语法、事件编排、气泡窗口等工程思路的参考 |
+| [Ssssshaiiko/WHALEL2D](https://github.com/Ssssshaiiko/WHALEL2D) | PolyForm Noncommercial 1.0.0 + 额外许可 | DeepFish 的上游；仅经调研文档间接了解，未复制 |
+| [ICEAXEMAN/DeepFish-voice](https://github.com/ICEAXEMAN/DeepFish-voice) | PolyForm Noncommercial 1.0.0 | 气泡时间轴、嘴型与语音分层的思路参考；其 529 条录音未使用 |
+| [XiaTian-606/dsh-whale-pulse](https://github.com/XiaTian-606/dsh-whale-pulse) | MIT | 音频采集思路的间接参考（经 DeepFish 调研），未复制代码 |
+
+DSH 的事件名、MCP 协议、HTTP 形状是公开接口，不属于上述项目的版权；本仓库只借协议形状。
+
+英文摘要 / English summary:
+
+> This project is MIT-licensed (see LICENSE). It bundles the MIT-licensed `pixi.js` and
+> `pixi-live2d-display` renderer and Microsoft's redistributable WebView2 SDK. It does **not**
+> bundle the Live2D Cubism SDK/Core, any Live2D model, or the "大肥鱼" character assets. The
+> PolyForm-Noncommercial projects listed above were read for engineering inspiration only; no
+> source code, dialogue, audio, models, or artwork from them is copied into this repository.

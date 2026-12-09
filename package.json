@@ -1,0 +1,55 @@
+{
+  "name": "dsh-fish-withu",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Fish with U (鱼你一起) — a desktop pet for DeepSeek Harness: always on top, draggable, speech bubbles, push-to-talk, TTS, and optional Live2D.",
+  "license": "MIT",
+  "author": "ibmccf",
+  "keywords": [
+    "dsh",
+    "dsh-bundle",
+    "dsh-plugin",
+    "desktop-pet",
+    "live2d",
+    "tts",
+    "speech"
+  ],
+  "icon": "icon.svg",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ibmccf/dsh-fish-withu.git"
+  },
+  "homepage": "https://github.com/ibmccf/dsh-fish-withu#readme",
+  "bugs": {
+    "url": "https://github.com/ibmccf/dsh-fish-withu/issues"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "lib",
+    "assets",
+    "helper",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/schemastery": "^3.19.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
