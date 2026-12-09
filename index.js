@@ -311,6 +311,32 @@ export function apply(ctx, config) {
   }
 
   /**
+   * The interjection labels MiniMax Studio shows in Chinese, mapped to the English tags its API
+   * actually understands. A tag outside this list is left alone (pinyin pronunciation in
+   * parentheses, for example, is a real MiniMax feature).
+   */
+  const INTERJECTIONS = new Map([
+    ['笑声', 'laughs'], ['大笑', 'laughs'], ['轻笑', 'chuckle'], ['咳嗽', 'coughs'], ['清嗓子', 'clear-throat'],
+    ['呻吟', 'groans'], ['呼吸', 'breath'], ['正常换气', 'breath'], ['换气', 'breath'], ['喘气', 'pant'],
+    ['喘息', 'gasps'], ['吸气', 'inhale'], ['呼气', 'exhale'], ['嗅', 'sniffs'], ['叹气', 'sighs'],
+    ['哼', 'snorts'], ['打嗝', 'burps'], ['咂嘴', 'lip-smacking'], ['哼歌', 'humming'], ['喷嚏', 'sneezes'],
+    ['打喷嚏', 'sneezes'],
+  ])
+  const INTERJECTION_TAG = new RegExp(`\\((${[...new Set(INTERJECTIONS.values())].join('|')})\\)`, 'g')
+
+  /**
+   * Interjection tags only exist in the English spelling, and only the `speech-2.8` series supports
+   * them at all; anywhere else the tag would be read out loud, so it is removed there.
+   */
+  function speakableText(text, model) {
+    const mapped = String(text ?? '').replace(/[(（]([^()（）]{1,12})[)）]/g, (whole, name) => {
+      const tag = INTERJECTIONS.get(name.trim())
+      return tag ? `(${tag})` : whole
+    })
+    return /^speech-2\.8/.test(model) ? mapped : mapped.replace(INTERJECTION_TAG, '')
+  }
+
+  /**
    * One MiniMax speech request. `emotion` is a per-line override (from `pet_say`); without it the
    * configured `tts.emotion` applies, and empty means the voice's own default tone.
    */
@@ -321,9 +347,9 @@ export function apply(ctx, config) {
     const endpoint = `https://api.minimaxi.com/v1/t2a_v2${tts.groupId ? `?GroupId=${encodeURIComponent(tts.groupId)}` : ''}`
     const model = !tts.model || tts.model === 'tts-1' ? 'speech-2.8-turbo' : tts.model
     const voiceSetting = { voice_id: voice, speed: Number(tts.rate) || 1, vol: 1, pitch: 0 }
-    // MiniMax voices that support it accept happy / sad / angry / fearful / disgusted / surprised /
-    // neutral here. Sending it for a voice that does not support it is rejected by the API, so it is
-    // only added when one is actually configured.
+    // MiniMax accepts happy / sad / angry / fearful / disgusted / surprised / calm (plus fluent and
+    // whisper on the 2.6 series). Sending it for a voice that does not support it is rejected, so it
+    // is only added when one is actually configured.
     const mood = String(emotion ?? tts.emotion ?? '').trim()
     if (mood) voiceSetting.emotion = mood
     const response = await fetch(endpoint, {
@@ -331,7 +357,7 @@ export function apply(ctx, config) {
       headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
       body: JSON.stringify({
         model,
-        text: String(text).slice(0, 2000),
+        text: speakableText(text, model).slice(0, 2000),
         stream: false,
         language_boost: 'auto',
         voice_setting: voiceSetting,
@@ -621,7 +647,7 @@ export function apply(ctx, config) {
         interrupt: { type: 'boolean', description: 'Replace what the pet is currently showing instead of queueing after it.' },
         emotion: {
           type: 'string',
-          enum: ['happy', 'sad', 'angry', 'fearful', 'disgusted', 'surprised', 'neutral'],
+          enum: ['happy', 'sad', 'angry', 'fearful', 'disgusted', 'surprised', 'calm'],
           description: 'Voice tone for this line (MiniMax speech only); omit to use the configured tone.',
         },
       },

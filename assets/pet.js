@@ -45,7 +45,7 @@
       ttsVoice: '音色', ttsDefaultVoice: '默认', ttsRate: '语速', ttsVolume: '音量',
       ttsUrl: '接口地址 (POST)', ttsModel: '模型', ttsVoiceId: '音色 ID', ttsKeyEnv: 'API Key 环境变量', ttsGroupId: 'GroupId',
       ttsEmotion: '情绪', ttsEmotionDefault: '跟随音色默认', ttsEmotionHappy: '开心', ttsEmotionSad: '悲伤', ttsEmotionAngry: '生气',
-      ttsEmotionFearful: '害怕', ttsEmotionDisgusted: '厌恶', ttsEmotionSurprised: '惊讶', ttsEmotionNeutral: '中性',
+      ttsEmotionFearful: '害怕', ttsEmotionDisgusted: '厌恶', ttsEmotionSurprised: '惊讶', ttsEmotionCalm: '平静',
       ttsTry: '试听', ttsTrying: '正在朗读…',
       sLive2d: 'Live2D', live2dLoading: '正在加载 Live2D 模型…', live2dNone: '未启用，当前显示内置桌宠。',
       live2dNeedCore: '缺少 Cubism Core 运行时。', live2dNeedModel: '缺少模型文件（*.model3.json）。',
@@ -90,7 +90,7 @@
       ttsVoice: 'Voice', ttsDefaultVoice: 'Default', ttsRate: 'Speed', ttsVolume: 'Volume',
       ttsUrl: 'Endpoint (POST)', ttsModel: 'Model', ttsVoiceId: 'Voice ID', ttsKeyEnv: 'API key env var', ttsGroupId: 'GroupId',
       ttsEmotion: 'Emotion', ttsEmotionDefault: "Voice default", ttsEmotionHappy: 'Happy', ttsEmotionSad: 'Sad', ttsEmotionAngry: 'Angry',
-      ttsEmotionFearful: 'Fearful', ttsEmotionDisgusted: 'Disgusted', ttsEmotionSurprised: 'Surprised', ttsEmotionNeutral: 'Neutral',
+      ttsEmotionFearful: 'Fearful', ttsEmotionDisgusted: 'Disgusted', ttsEmotionSurprised: 'Surprised', ttsEmotionCalm: 'Calm',
       ttsTry: 'Try', ttsTrying: 'Speaking…',
       sLive2d: 'Live2D', live2dLoading: 'Loading Live2D model…', live2dNone: 'Not enabled; showing the built-in pet.',
       live2dNeedCore: 'Cubism Core runtime is missing.', live2dNeedModel: 'Model file (*.model3.json) is missing.',
@@ -2109,7 +2109,7 @@
         { value: 'fearful', label: t('ttsEmotionFearful') },
         { value: 'disgusted', label: t('ttsEmotionDisgusted') },
         { value: 'surprised', label: t('ttsEmotionSurprised') },
-        { value: 'neutral', label: t('ttsEmotionNeutral') },
+        { value: 'calm', label: t('ttsEmotionCalm') },
       ], tts.emotion || '', value => save({ tts: { emotion: value } }))))
     }
     if (tts.mode === 'http') {
