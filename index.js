@@ -527,19 +527,57 @@ export function apply(ctx, config) {
   }
 
   /** Turn one recorded WAV into text and, unless disabled, into a user message. */
-  async function transcribeVoice(wav) {
-    if (!Buffer.isBuffer(wav) || wav.length < 2048) throw new Error('录音太短，按住再说一次')
+  /**
+   * POST one WAV to an OpenAI-compatible transcription endpoint (`/v1/audio/transcriptions` shape:
+   * multipart `file` + `model`, optional `language`) and return the text.
+   */
+  async function transcribeHttp(wav, settings) {
+    const raw = String(settings.asrUrl || '').trim()
+    if (!raw) throw new Error('语音识别接口地址为空')
+    let endpoint
+    try { endpoint = new URL(raw) } catch { throw new Error('语音识别接口地址无效') }
+    if (endpoint.protocol !== 'http:' && endpoint.protocol !== 'https:') throw new Error('语音识别接口必须是 http 或 https')
+    const form = new FormData()
+    form.append('file', new Blob([wav], { type: 'audio/wav' }), 'speech.wav')
+    form.append('model', String(settings.asrModel || 'whisper-1'))
+    const language = String(settings.language || '').trim()
+    if (language && language !== 'auto') form.append('language', language)
+    const headers = {}
+    const key = settings.asrApiKeyEnv ? process.env[settings.asrApiKeyEnv] : undefined
+    if (key) headers.authorization = `Bearer ${key}`
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers,
+      body: form,
+      signal: AbortSignal.timeout(60000),
+    })
+    const payload = await response.json().catch(() => null)
+    if (!response.ok) throw new Error(`语音识别接口返回 HTTP ${response.status}`)
+    const text = String(payload?.text ?? payload?.result ?? '').trim()
+    if (!text) throw new Error('语音识别接口没有返回文字')
+    return text
+  }
+
+  /** One WAV in, one transcript out: the Host's own speech service or the configured HTTP endpoint. */
+  async function recognise(wav, settings) {
+    if (settings.asrMode === 'http') return { text: await transcribeHttp(wav, settings), seconds: 0 }
     const speech = ctx.get('speechToText')
-    if (!speech) throw new Error('语音识别没有启用：在插件面板里启用 Voice Input')
-    const settings = runtime.snapshot.voice || {}
+    if (!speech) throw new Error('语音识别没有启用：在插件面板里启用 Voice Input，或把识别方式改成 HTTP 接口')
     const spec = speech.resolve({ audio: new Uint8Array(wav), language: settings.language || 'zh' })
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), 60000)
-    let transcript
-    try { transcript = await speech.transcribe(spec, controller.signal) }
-    finally { clearTimeout(timer) }
-    const text = String(transcript?.text ?? '').trim()
-    const seconds = Number(transcript?.audioSeconds ?? 0)
+    try {
+      const transcript = await speech.transcribe(spec, controller.signal)
+      return { text: String(transcript?.text ?? '').trim(), seconds: Number(transcript?.audioSeconds ?? 0) }
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  async function transcribeVoice(wav) {
+    if (!Buffer.isBuffer(wav) || wav.length < 2048) throw new Error('录音太短，按住再说一次')
+    const settings = runtime.snapshot.voice || {}
+    const { text, seconds } = await recognise(wav, settings)
     if (!text) return { text: '', submitted: false, seconds, reason: '没听清' }
     if (settings.autoSubmit === false) return { text, submitted: false, seconds, reason: '自动提交已关闭' }
     const sent = await submitTranscript(text)
@@ -549,19 +587,11 @@ export function apply(ctx, config) {
   /** Recognise without submitting: the page decides whether a wake phrase was heard. */
   async function transcribeOnly(wav) {
     if (!Buffer.isBuffer(wav) || wav.length < 2048) return { text: '' }
-    const speech = ctx.get('speechToText')
-    if (!speech) return { text: '' }
-    const settings = runtime.snapshot.voice || {}
-    const spec = speech.resolve({ audio: new Uint8Array(wav), language: settings.language || 'zh' })
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), 30000)
     try {
-      const transcript = await speech.transcribe(spec, controller.signal)
-      return { text: String(transcript?.text ?? '').trim() }
+      const { text } = await recognise(wav, runtime.snapshot.voice || {})
+      return { text }
     } catch {
       return { text: '' }
-    } finally {
-      clearTimeout(timer)
     }
   }
 

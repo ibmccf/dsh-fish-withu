@@ -64,6 +64,9 @@
       voiceTarget: '语音发送到', voiceTargetAuto: '自动（最近在用的会话）', voiceTargetMissing: '（已关闭的会话）',
       voiceTargetNote: '识别出的这段话发到哪个会话。● 是最近有过动静的那个，「自动」就发给它；不顺眼就直接选定一个。',
       voiceDevice: '麦克风', voiceDeviceAuto: '系统默认', voiceDeviceMissing: '（已拔出的设备）', voiceDeviceN: '麦克风',
+      asrMode: '识别方式', asrDsh: 'DSH 内置语音识别', asrHttp: 'HTTP 接口（OpenAI 兼容）',
+      asrUrl: '识别接口地址 (POST)', asrModel: '模型', asrKeyEnv: 'API Key 环境变量',
+      asrNote: '接口按 OpenAI 的 /v1/audio/transcriptions 约定接收 multipart（file + model + language），返回 JSON 里的 text。',
       voiceDeviceNote: '识别用的是这里的麦克风。如果听到的是游戏/系统声音，多半是默认设备被设成了立体声混音。',
       voiceDeviceHidden: '设备名要先「按住说话」授权一次才会显示；先随便说一句，再打开设置。',
       voiceLastSend: '上次发送：', voiceLastSendNone: '上次发送：还没有记录（先说一句）。',
@@ -109,6 +112,9 @@
       voiceTarget: 'Send speech to', voiceTargetAuto: 'Automatic (most recently used)', voiceTargetMissing: '(conversation closed)',
       voiceTargetNote: 'Which conversation a transcript goes to. ● marks the one that was used last, and Automatic follows it.',
       voiceDevice: 'Microphone', voiceDeviceAuto: 'System default', voiceDeviceMissing: '(device unplugged)', voiceDeviceN: 'Microphone',
+      asrMode: 'Recognition', asrDsh: "DSH's own speech service", asrHttp: 'HTTP endpoint (OpenAI-compatible)',
+      asrUrl: 'Endpoint (POST)', asrModel: 'Model', asrKeyEnv: 'API key env var',
+      asrNote: 'The endpoint is called like OpenAI\'s /v1/audio/transcriptions: multipart with file, model and language, and its JSON `text` is used.',
       voiceDeviceNote: 'The microphone the recogniser records. If you hear the game or system sound instead, the default device is probably "Stereo Mix".',
       voiceDeviceHidden: 'Device names appear after the pet has been allowed to use the microphone once — hold to talk once, then reopen the settings.',
       voiceLastSend: 'Last send:', voiceLastSendNone: 'Last send: nothing yet — say something first.',
@@ -2524,6 +2530,20 @@
       // Chromium hides device labels until the origin has been allowed to use the microphone once.
       if (devices.length && devices.every(device => !device.label)) deviceNote.textContent = t('voiceDeviceHidden')
     }).catch(() => { deviceSelect.disabled = false })
+    // Where a transcript comes from: the Host's own speech service, or your own endpoint.
+    const asrSelect = el('select', { onchange: event => save({ voice: { asrMode: event.target.value } }) })
+    for (const [value, label] of [['dsh', t('asrDsh')], ['http', t('asrHttp')]]) {
+      const option = el('option', { value, text: label })
+      if ((voice.asrMode || 'dsh') === value) option.selected = true
+      asrSelect.appendChild(option)
+    }
+    push(row(t('asrMode'), asrSelect))
+    if (voice.asrMode === 'http') {
+      push(el('div', { class: 'field' }, [el('label', { text: t('asrUrl') }), textField(voice.asrUrl, value => save({ voice: { asrUrl: value } }), 'https://host/v1/audio/transcriptions')]))
+      push(row(t('asrModel'), textField(voice.asrModel, value => save({ voice: { asrModel: value } }), 'whisper-1')))
+      push(row(t('asrKeyEnv'), textField(voice.asrApiKeyEnv, value => save({ voice: { asrApiKeyEnv: value } }), 'OPENAI_API_KEY')))
+      push(el('div', { class: 'note', text: t('asrNote') }))
+    }
     const wakeBox = checkbox(voice.wakeEnabled === true, value => save({ voice: { wakeEnabled: value } }))
     wakeBox.checked = voice.wakeEnabled === true
     push(row(t('voiceWakeEnabled'), wakeBox))
