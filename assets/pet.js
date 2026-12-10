@@ -65,7 +65,9 @@
       voiceTargetNote: '识别出的这段话发到哪个会话。● 是最近有过动静的那个，「自动」就发给它；不顺眼就直接选定一个。',
       voiceDevice: '麦克风', voiceDeviceAuto: '系统默认', voiceDeviceMissing: '（已拔出的设备）', voiceDeviceN: '麦克风',
       asrMode: '识别方式', asrDsh: 'DSH 内置语音识别', asrHttp: 'HTTP 接口（OpenAI 兼容）',
-      asrUrl: '识别接口地址 (POST)', asrModel: '模型', asrKeyEnv: 'API Key 环境变量',
+      asrUrl: '识别接口地址 (POST)', asrModel: '模型', asrKeyEnv: 'API Key 环境变量', asrModelHint: 'whisper-1（留空则不发送）',
+      asrKey: 'API Key（存 DSH 凭据库）', asrKeySave: '保存', asrKeyClear: '清除',
+      asrKeySaved: '已保存到凭据库。', asrKeyMissing: '还没有保存。', asrKeyReadOnly: '凭据库是只读的，无法保存。', asrKeyStatusUnknown: '无法读取凭据状态。',
       asrNote: '接口按 OpenAI 的 /v1/audio/transcriptions 约定接收 multipart（file + model + language），返回 JSON 里的 text。',
       voiceDeviceNote: '识别用的是这里的麦克风。如果听到的是游戏/系统声音，多半是默认设备被设成了立体声混音。',
       voiceDeviceHidden: '设备名要先「按住说话」授权一次才会显示；先随便说一句，再打开设置。',
@@ -113,7 +115,9 @@
       voiceTargetNote: 'Which conversation a transcript goes to. ● marks the one that was used last, and Automatic follows it.',
       voiceDevice: 'Microphone', voiceDeviceAuto: 'System default', voiceDeviceMissing: '(device unplugged)', voiceDeviceN: 'Microphone',
       asrMode: 'Recognition', asrDsh: "DSH's own speech service", asrHttp: 'HTTP endpoint (OpenAI-compatible)',
-      asrUrl: 'Endpoint (POST)', asrModel: 'Model', asrKeyEnv: 'API key env var',
+      asrUrl: 'Endpoint (POST)', asrModel: 'Model', asrKeyEnv: 'API key env var', asrModelHint: 'whisper-1 (empty = not sent)',
+      asrKey: 'API key (in the DSH credential store)', asrKeySave: 'Save', asrKeyClear: 'Clear',
+      asrKeySaved: 'Saved in the credential store.', asrKeyMissing: 'Nothing saved yet.', asrKeyReadOnly: 'The credential store is read-only.', asrKeyStatusUnknown: 'Could not read the credential status.',
       asrNote: 'The endpoint is called like OpenAI\'s /v1/audio/transcriptions: multipart with file, model and language, and its JSON `text` is used.',
       voiceDeviceNote: 'The microphone the recogniser records. If you hear the game or system sound instead, the default device is probably "Stereo Mix".',
       voiceDeviceHidden: 'Device names appear after the pet has been allowed to use the microphone once — hold to talk once, then reopen the settings.',
@@ -136,6 +140,13 @@
   let panelOpen = false
   let panelNote = null
   let busy = false
+  // Sliders currently held down. A range input does not capture the mouse pointer, so the release can
+  // land anywhere on the page; one listener for all of them ends every drag, and the settings panel
+  // stays untouched while one is held.
+  const heldRanges = new Set()
+  function releaseRanges() { for (const release of [...heldRanges]) release() }
+  window.addEventListener('pointerup', releaseRanges, true)
+  window.addEventListener('pointercancel', releaseRanges, true)
   let lastHit = ''
   let lastFitBox = 0
   let audioContext = null
@@ -196,9 +207,20 @@
       const waiter = speechWaiters.get(data.id)
       if (waiter) { speechWaiters.delete(data.id); waiter(data.ok !== false) }
     } else if (data.t === 'host-info') {
-      hostView = { w: Number(data.w) || 0, h: Number(data.h) || 0 }
+      hostView = {
+        w: Number(data.w) || 0, h: Number(data.h) || 0,
+        maxW: Number(data.maxW) || 0, maxH: Number(data.maxH) || 0,
+      }
       lastHit = ''
+      alignScaleToScreen()
       layoutPet()
+      // The slider's own upper end may have moved with the screen it is on.
+      if (panelOpen) renderPanel()
+    } else if (data.t === 'reflow') {
+      // The settings dialog closed, and a size it only previewed must not outlive it: apply the
+      // setting again, which asks for the window the settings want.
+      lastHit = ''
+      syncLayout()
     } else if (data.t === 'cursor') {
       // The host reports the pointer on every move and on every query. Only a *move* counts as
       // attention: a pointer parked on one spot releases her after `GAZE_IDLE_MS`.
@@ -265,6 +287,7 @@
       return
     }
     // The pet box follows the window; the model fills it, so nothing is clipped.
+    alignScaleToScreen()
     const size = boxSize()
     els.wrap.style.width = `${size}px`
     els.wrap.style.height = `${size}px`
@@ -310,28 +333,64 @@
 
   // ---- layout and hit regions ---------------------------------------------
 
-  /** The box the settings ask for, before the window can say otherwise. */
-  function desiredBox() {
-    return Math.round(BASE * 2 * clamp(Number(cfg?.scale) || 1, 0.25, 5))
+  // Her box is BASE * 2 at scale 1 (480 px). The ceiling is not a taste setting: the window can never
+  // be taller than the screen's work area, so the slider ends where the screen does instead of at a
+  // number the host would clamp away anyway (which is why most of the old 0.5–5 range did nothing).
+  const SCALE_MIN = 0.3
+  const SCALE_MAX = 5
+  const SCALE_STEP = 0.05
+  const BOX_MIN = 120
+
+  // What the host last reported about itself (HostInfo in PetHost.cs): its geometry and the work area
+  // it has, both in the CSS pixels this page draws in.
+  let hostView = { w: 0, h: 0, maxW: 0, maxH: 0 }
+
+  /** The room the pet window has: the host's work area, otherwise this page's own screen. */
+  function screenRoom() {
+    if (hostView.maxW > 0 && hostView.maxH > 0) return { w: hostView.maxW, h: hostView.maxH }
+    const screen = window.screen || {}
+    const w = Number(screen.availWidth) || 0
+    const h = Number(screen.availHeight) || 0
+    return w > 0 && h > 0 ? { w, h } : { w: 0, h: 0 }
   }
+
+  /** Upper end of the size slider: the largest scale this screen can show, on the 0.05 grid. */
+  function scaleMax() {
+    const room = screenRoom()
+    if (!room.w || !room.h) return SCALE_MAX
+    const largest = Math.min(room.w, room.h) / (BASE * 2)
+    const steps = Math.floor(largest / SCALE_STEP + 1e-6)
+    // Hundredths, not 29 × 0.05: the slider's value has to sit on its own step grid exactly.
+    return clamp(Math.round(steps * SCALE_STEP * 100) / 100, SCALE_MIN, SCALE_MAX)
+  }
+
+  /** The box the settings ask for; the host clamps the window it actually gets. */
+  function desiredBox() {
+    return Math.round(BASE * 2 * clamp(Number(cfg?.scale) || 1, SCALE_MIN, scaleMax()))
+  }
+
+  // Set when a resize request goes out and cleared once the window has that size. It only holds the
+  // *drawn* size steady; it never suppresses a resize event — freezing those for 720 ms is what made
+  // a bigger pet stay small and then jump.
+  let resizeHoldUntil = 0
 
   /**
    * Rendered pet box on screen, in CSS pixels; the model scales with it.
    *
-   * While a window resize this page asked for is still settling, the *previous* size is kept: the
-   * viewport is briefly neither old nor new, and measuring it there made the box (and the model)
-   * flip between two sizes every frame — the pet twitched and, because a resize re-anchors the
-   * window, drifted across the screen as well.
+   * The size comes from the settings, never from the viewport: measuring the viewport here and asking
+   * the window to match the result is what used to feed the size back into another request
+   * (672 -> 892 -> 670 -> 893). While a resize this page asked for is in flight the new size is drawn
+   * already — she is anchored to the bottom centre, so the couple of pixels that do not fit yet are
+   * clipped at the top for a frame instead of her staying small and then jumping.
    */
   function boxSize() {
-    if (performance.now() < resizeSettleUntil && stableBox > 0) return stableBox
-    const desired = desiredBox()
-    // Never exceed the window: the host clamps the window to the screen, so a box
-    // larger than the viewport would draw her off the edge and clip the clicks.
-    const maxWidth = window.innerWidth || desired
-    const maxHeight = Math.max(120, (window.innerHeight || desired + 80) - 80)
-    stableBox = Math.max(80, Math.min(desired, maxWidth, maxHeight))
-    return stableBox
+    const target = desiredBox()
+    if (performance.now() < resizeHoldUntil) return Math.max(BOX_MIN, target)
+    // Afterwards the window is the truth: a host that clamped the request (stale maximum, monitor
+    // change) must not be drawn past, or the top of her head is cut off.
+    const width = window.innerWidth || target
+    const height = window.innerHeight || target
+    return Math.max(BOX_MIN, Math.min(target, width, height))
   }
 
   /** Size the pet box to the window and re-fit the model; used on load and on resize. */
@@ -388,45 +447,49 @@
 
   /** Ask the host for a window that fits the configured size; it clamps to the screen. */
   let requested = { w: 0, h: 0 }
-  // Set while a resize written here is still in flight: the window is between two sizes during that
-  // time, and measuring it then is what used to feed the size back into another request, forever.
-  let resizeSettleUntil = 0
-  let stableBox = 0
-  let settleTimer = 0
+  // One message per thumb movement is still more than the host needs, and a slider drag can ask for a
+  // new size dozens of times a second.
+  const RESIZE_GAP_MS = 60
+  let resizeSentAt = 0
+  let resizeTimer = 0
+
+  function sendResize() {
+    resizeTimer = 0
+    resizeSentAt = performance.now()
+    sendHost({ t: 'resize', w: requested.w, h: requested.h })
+  }
 
   function requestWindowSize() {
     if (!cfg || !bridge) return
-    const box = desiredBox()
-    // One CSS pixel is one WPF DIP: the host pins WebView2's zoom so the page can
-    // measure itself. Multiplying by a ratio sampled mid-resize made the two sides
-    // chase each other (672 -> 892 -> 670 -> 893), which showed up as a flicker and
-    // as regions computed for the wrong window.
-    const width = Math.round(box)
-    const height = Math.round(box + 80)
+    // One CSS pixel is one WPF DIP: the host pins WebView2's zoom so the page can measure itself.
+    // Multiplying by a ratio sampled mid-resize made the two sides chase each other.
+    const width = Math.round(desiredBox())
+    const height = width
     // Hysteresis: a couple of pixels of rounding must not start a resize loop.
-    if (Math.abs(width - requested.w) < 4 && Math.abs(height - requested.h) < 4) return
+    if (Math.abs(width - requested.w) < 2 && Math.abs(height - requested.h) < 2) return
     requested = { w: width, h: height }
-    resizeSettleUntil = performance.now() + 700
-    sendHost({ t: 'resize', w: width, h: height })
-    // One measurement after the host has settled, then the new size is trusted again.
-    clearTimeout(settleTimer)
-    settleTimer = setTimeout(() => {
-      resizeSettleUntil = 0
-      stableBox = 0
-      reportHostInfo()
-      layoutPet()
-    }, 720)
+    resizeHoldUntil = performance.now() + 600
+    // Leading + trailing throttle: the first move of a drag goes out at once, the last one still
+    // arrives after the hand has stopped.
+    const wait = Math.max(0, RESIZE_GAP_MS - (performance.now() - resizeSentAt))
+    if (wait === 0) { clearTimeout(resizeTimer); sendResize() }
+    else if (!resizeTimer) resizeTimer = setTimeout(sendResize, wait)
   }
 
   let loggedGeometry = ''
+  let loggedAt = -Infinity
   function syncLayout() {
     if (!cfg) return
     requestWindowSize()
     requestAnimationFrame(() => {
       const regions = computeHit()
       const geometry = `${window.innerWidth}x${window.innerHeight}`
-      if (geometry !== loggedGeometry) {
+      // Throttled: a slider drag changes the viewport a dozen times a second, and the plugin's log
+      // ring is small enough to lose the interesting lines to that.
+      const now = performance.now()
+      if (geometry !== loggedGeometry && now - loggedAt > 1000) {
         loggedGeometry = geometry
+        loggedAt = now
         report('info', `geometry viewport=${geometry} host=${hostView.w}x${hostView.h} box=${boxSize()} hit=${JSON.stringify(regions[0] ?? null)}`)
       }
       const hit = JSON.stringify(regions)
@@ -435,20 +498,50 @@
   }
 
   // The only resizes this window can see are the ones asked for above, plus a DPI change when it is
-  // dragged to another monitor; during a settling resize the layout must not run again.
+  // dragged to another monitor. A resize only re-lays out what the settings say; it never asks for
+  // another size, so the page and the window cannot chase each other.
+  let hostInfoAt = 0
   window.addEventListener('resize', () => {
-    if (performance.now() < resizeSettleUntil) return
-    stableBox = 0
+    // The window has the size that was asked for, so the drawn size can trust the viewport again.
+    if (Math.abs(window.innerWidth - requested.w) <= 2 && Math.abs(window.innerHeight - requested.h) <= 2) {
+      resizeHoldUntil = 0
+    } else if (requested.w > 0 && performance.now() - hostInfoAt > 3000) {
+      // It came back smaller than it was asked for: the host is clamping to a work area this page
+      // overestimated (another monitor, a changed taskbar). Ask for the real ceiling — the answer
+      // moves the slider's upper end and aligns the stored value.
+      reportHostInfo()
+    }
     layoutPet()
   })
 
-  // The page and the host both measure in device-independent units (one CSS pixel =
-  // one WPF DIP); `hostView` is kept for diagnostics only.
-  let hostView = { w: 0, h: 0 }
-
-  /** Ask the native host for its own geometry, which the page cannot measure. */
+  /** Ask the native host for its own geometry and for the room the screen gives her. */
   function reportHostInfo() {
+    hostInfoAt = performance.now()
     if (bridge) sendHost({ t: 'host-info' })
+  }
+
+  let scaleAlignedTo = 0
+
+  /**
+   * A stored size above what the screen can show would leave the slider pinned at its end while the
+   * number beside it claims something else — and nothing would move when it was dragged. Align it
+   * once, so the saved number is the size she actually is.
+   */
+  function alignScaleToScreen() {
+    if (!cfg || settingsWindow || heldRanges.size > 0) return
+    // The host's work area is the exact number; window.screen is only trusted when there is no host
+    // to ask (the plain browser preview), because a WebView2 screen report can be the physical size.
+    if (bridge && !(hostView.maxW > 0 && hostView.maxH > 0)) return
+    const max = scaleMax()
+    if (max <= SCALE_MIN) return
+    // Once per ceiling: if the host later reports a smaller work area than the screen does, the saved
+    // value is aligned to that one too.
+    if (Math.abs(max - scaleAlignedTo) < 0.001) return
+    scaleAlignedTo = max
+    const scale = Number(cfg.scale) || 1
+    if (scale <= max + 0.001) return
+    cfg.scale = max
+    save({ scale: max })
   }
 
   // ---- built-in pet -------------------------------------------------------
@@ -2174,6 +2267,24 @@
     }
   }
 
+  /**
+   * Drag preview of the size slider. Her window belongs to the native host, so the page cannot resize
+   * it: it asks the host, which applies each step with one SetWindowPos. Nothing is written here — the
+   * release saves the number that ended up on screen.
+   */
+  function previewScale(next) {
+    if (!cfg) return
+    cfg.scale = clamp(Number(next) || 1, SCALE_MIN, scaleMax())
+    if (settingsWindow) {
+      // The dialog is its own window, so it asks for her window directly.
+      const box = desiredBox()
+      sendHost({ t: 'resize', w: box, h: box })
+      return
+    }
+    requestWindowSize()
+    layoutPet()
+  }
+
   function pickFolder(title) {
     return new Promise(resolve => {
       const id = `f${++idCounter}`
@@ -2201,20 +2312,45 @@
     return el('div', { class: 'row' }, [el('label', { text: label }), control])
   }
 
-  function range(value, min, max, step, onChange) {
+  /**
+   * A slider that previews every movement (`onPreview`, optional) and commits the settled value
+   * (`onChange`). Most settings are only worth saving on release, but the size of the pet has to be
+   * seen while the thumb is being dragged — there is nothing else to look at.
+   */
+  function range(value, min, max, step, onChange, onPreview) {
     const decimals = String(step).split('.')[1]?.length ?? 0
-    const input = el('input', { type: 'range', min, max, step, value, onchange: event => commit(Number(event.target.value)) })
-    const output = el('output', { class: 'value', text: format(Number(value)) })
+    const numeric = Number(value)
+    // The stored value can be outside the range the screen allows (an old, oversized setting), and a
+    // range input would silently clamp the thumb while the number next to it kept the old value.
+    const start = clamp(Number.isFinite(numeric) ? numeric : Number(min), Number(min), Number(max))
+    // One listener for each event, attached once: `onchange` in the attributes *and* an
+    // addEventListener below made every release save twice and rebuild the panel twice.
+    const input = el('input', { type: 'range', min, max, step, value: start })
+    const output = el('output', { class: 'value', text: format(start) })
+    let held = false
     function format(number) {
       const digits = decimals > 0 && Number(step) >= 0.1 ? 1 : decimals
       return digits > 0 ? number.toFixed(digits) : String(Math.round(number))
     }
-    function commit(next) {
+    function preview(next) {
       output.textContent = format(next)
+      if (onPreview) onPreview(next)
+    }
+    function commit(next) {
+      preview(next)
       onChange(next)
     }
-    input.addEventListener('input', () => { output.textContent = format(Number(input.value)) })
-    input.addEventListener('change', () => commit(Number(input.value)))
+    // While the thumb is held the panel must not be rebuilt: the save that follows a release comes
+    // back as a state broadcast, and replacing the element mid-drag drops the drag.
+    function release() {
+      if (!held) return
+      held = false
+      heldRanges.delete(release)
+    }
+    input.addEventListener('pointerdown', () => { if (!held) { held = true; heldRanges.add(release) } })
+    input.addEventListener('input', () => preview(Number(input.value)))
+    // `change` is the commit, for a released thumb and for a keyboard change alike.
+    input.addEventListener('change', () => { commit(Number(input.value)); release() })
     return el('span', { class: 'slider' }, [input, output])
   }
 
@@ -2241,35 +2377,46 @@
     const label = (chinese, english) => zh ? chinese : english
     const input = el('input', { type: 'password', autocomplete: 'off', 'aria-label': 'API Key' })
     const status = el('p', { class: 'note err', role: 'alert', hidden: true })
-    const state = el('span', { class: 'key-state' })
+    const state = el('span', { class: 'key-state', 'aria-live': 'polite' })
     const saveKey = el('button', { type: 'button', text: label('保存密钥', 'Save key') })
     const removeKey = el('button', { type: 'button', text: label('删除密钥', 'Remove key') })
-    input.disabled = saveKey.disabled = removeKey.disabled = true
+    const retry = el('button', { type: 'button', text: label('重新检查', 'Check again'), hidden: true })
+    const removeNote = el('p', { class: 'note', hidden: true, text: label('删除也会移除此服务在旧版中保存的密钥。', 'Removing the key also removes any key saved for this provider in the previous version.') })
     function present(result) {
-      status.hidden = true
-      state.textContent = result.configured ? label('已保存', 'Saved') : label('未设置', 'Not set')
-      input.placeholder = result.configured ? label('已保存；输入新密钥可替换', 'Saved; type a new key to replace it') : ''
+      state.textContent = result.source === 'legacy' ? label('沿用旧版密钥', 'Using previous version’s key')
+        : result.configured ? label('已保存', 'Saved') : label('未设置', 'Not set')
+      input.placeholder = result.configured ? label('输入新密钥可替换', 'Type a new key to replace it') : ''
       input.disabled = saveKey.disabled = !result.writable
-      removeKey.disabled = !result.writable || !result.configured
+      removeNote.hidden = removeKey.disabled = !result.writable || !result.configured
     }
     async function update(action) {
       const secret = input.value
       input.value = ''
       input.disabled = saveKey.disabled = removeKey.disabled = true
+      status.hidden = retry.hidden = removeNote.hidden = true
+      state.textContent = label('检查中…', 'Checking…')
       try {
         present(await api('tts-credential', { provider, action, ...(action === 'set' ? { secret } : {}) }))
       } catch {
-        status.textContent = label('无法更新凭据，请重试', 'Could not update credential. Try again.')
-        status.hidden = false
-        input.disabled = saveKey.disabled = removeKey.disabled = false
+        if (action !== 'status') {
+          try {
+            present(await api('tts-credential', { provider, action: 'status' }))
+            status.textContent = label('无法完成密钥操作，请重试。', 'Could not complete the key operation. Try again.')
+            status.hidden = false
+            return
+          } catch { /* Status is also unavailable. */ }
+        }
+        state.textContent = label('状态不可用', 'Status unavailable')
+        retry.hidden = false
       }
     }
     saveKey.addEventListener('click', () => { if (input.value.trim()) void update('set') })
     removeKey.addEventListener('click', () => void update('remove'))
+    retry.addEventListener('click', () => void update('status'))
     void update('status')
     input.id = 'tts-api-key'
     return el('div', { class: 'field' }, [el('label', { for: input.id }, [el('span', { text: 'API Key' }), state]), input,
-      el('div', { class: 'btns' }, [saveKey, removeKey]), status])
+      el('div', { class: 'btns' }, [saveKey, removeKey, retry]), removeNote, status])
   }
 
   // The panel is split into tabs: ten headings down one scroll column made every setting hard to
@@ -2279,6 +2426,9 @@
 
   function renderPanel() {
     if (!cfg || !panelOpen) return
+    // A slider is held right now: the DOM it lives in must not be replaced underneath the pointer,
+    // and the value on its way back from the host would restart the drag.
+    if (heldRanges.size > 0) return
     const body = el('div', { id: 'panel-body' })
     const header = el('header', {}, [
       el('span', { text: t('title') }),
@@ -2304,7 +2454,9 @@
 
     // Appearance
     section('look', t('sAppearance'))
-    push(row(t('scale'), range(cfg.scale, 0.5, 5, 0.05, value => save({ scale: value }))))
+    // The upper end is the largest size this screen can actually show; the old fixed 5.0 offered
+    // most of its travel for sizes the window was clamped away from.
+    push(row(t('scale'), range(cfg.scale, SCALE_MIN, scaleMax(), SCALE_STEP, value => save({ scale: value }), previewScale)))
     push(row(t('opacity'), range(cfg.opacity, 0.2, 1, 0.05, value => save({ opacity: value }))))
     const topmostBox = checkbox(cfg.topmost, value => save({ topmost: value })); topmostBox.checked = !!cfg.topmost
     push(row(t('topmost'), topmostBox))
@@ -2540,8 +2692,34 @@
     push(row(t('asrMode'), asrSelect))
     if (voice.asrMode === 'http') {
       push(el('div', { class: 'field' }, [el('label', { text: t('asrUrl') }), textField(voice.asrUrl, value => save({ voice: { asrUrl: value } }), 'https://host/v1/audio/transcriptions')]))
-      push(row(t('asrModel'), textField(voice.asrModel, value => save({ voice: { asrModel: value } }), 'whisper-1')))
+      push(row(t('asrModel'), textField(voice.asrModel, value => save({ voice: { asrModel: value } }), t('asrModelHint'))))
       push(row(t('asrKeyEnv'), textField(voice.asrApiKeyEnv, value => save({ voice: { asrApiKeyEnv: value } }), 'OPENAI_API_KEY')))
+      // The key itself never goes into settings.json: it is saved in the DSH credential store, and an
+      // env-var name above takes priority when one is given.
+      const asrKeyInput = el('input', { type: 'password', placeholder: 'sk-…', autocomplete: 'off' })
+      const asrKeyStatus = el('div', { class: 'note', text: '' })
+      const presentAsr = result => {
+        if (!result) { asrKeyStatus.textContent = t('asrKeyStatusUnknown'); return }
+        asrKeyStatus.textContent = result.configured
+          ? t('asrKeySaved')
+          : (result.writable === false ? t('asrKeyReadOnly') : t('asrKeyMissing'))
+      }
+      const callAsr = async payload => {
+        try { presentAsr(await api('asr-credential', payload)) } catch { presentAsr(null) }
+      }
+      const saveAsrKey = el('button', { type: 'button', text: t('asrKeySave'), onclick: () => {
+        const secret = asrKeyInput.value.trim()
+        if (!secret) return
+        asrKeyInput.value = ''
+        void callAsr({ action: 'set', secret })
+      } })
+      const clearAsrKey = el('button', { type: 'button', text: t('asrKeyClear'), onclick: () => void callAsr({ action: 'remove' }) })
+      push(el('div', { class: 'field' }, [
+        el('label', { text: t('asrKey') }),
+        el('div', { class: 'inline' }, [asrKeyInput, saveAsrKey, clearAsrKey]),
+      ]))
+      push(asrKeyStatus)
+      void callAsr({ action: 'status' })
       push(el('div', { class: 'note', text: t('asrNote') }))
     }
     const wakeBox = checkbox(voice.wakeEnabled === true, value => save({ voice: { wakeEnabled: value } }))

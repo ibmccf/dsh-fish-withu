@@ -471,7 +471,15 @@ namespace DshDesktopPet
             var window = new Window { Title = "鱼你一起 · 设置", Width = 470, Height = 640, Content = view, Owner = this, WindowStartupLocation = WindowStartupLocation.CenterScreen };
             _settingsWindow = window;
             _settingsWeb = view;
-            window.Closed += delegate { _settingsWindow = null; _settingsWeb = null; view.Dispose(); };
+            window.Closed += delegate
+            {
+                _settingsWindow = null;
+                _settingsWeb = null;
+                view.Dispose();
+                // The dialog can *preview* a size while the slider is dragged; one that was never
+                // saved must not outlive it, so the page is asked to apply the setting again.
+                PostToPage(new Dictionary<string, object> { { "t", "reflow" } });
+            };
             window.Show();
             try
             {
@@ -488,6 +496,12 @@ namespace DshDesktopPet
                         case "close-settings": window.Close(); break;
                         case "speak": _settingsSpeech = true; HandlePageMessage(message); break;
                         case "hide": case "open-url": case "stop-speech": case "pick-folder": HandlePageMessage(message); break;
+                        // Dragging the size slider previews on her real window; the dialog is not the
+                        // window, so it cannot do this itself.
+                        case "resize": Resize(GetDouble(message, "w", Width), GetDouble(message, "h", Height)); break;
+                        case "host-info":
+                            if (view.CoreWebView2 != null) view.CoreWebView2.PostWebMessageAsJson(Serializer.Serialize(HostInfo()));
+                            break;
                     }
                 };
                 view.CoreWebView2.NavigationCompleted += delegate { if (_settingsWeb == view) view.CoreWebView2.PostWebMessageAsJson(Serializer.Serialize(new { t = "voices", v = CollectVoices() })); };
@@ -510,8 +524,14 @@ namespace DshDesktopPet
             ShowActivated = Environment.GetEnvironmentVariable("PET_ACTIVATE") == "1";
             ResizeMode = ResizeMode.NoResize;
             WindowStartupLocation = WindowStartupLocation.Manual;
-            Width = options.Width;
-            Height = options.Height;
+            // The plugin asks for the size the settings want and cannot see this screen: fit the
+            // request to the work area before the window even exists, so it never opens taller than
+            // the display (and then has to be cut back while the page is still laying itself out).
+            double initialWidth = options.Width;
+            double initialHeight = options.Height;
+            ClampToWorkArea(ref initialWidth, ref initialHeight);
+            Width = initialWidth;
+            Height = initialHeight;
             PlaceInitially();
 
             _hitLayer = new Canvas { Background = Brushes.Transparent };
@@ -557,6 +577,22 @@ namespace DshDesktopPet
             _revealed = true;
             _revealTimer.Stop();
             Opacity = 1;
+        }
+
+        /// <summary>
+        /// Shrink a requested window size until it fits the work area, keeping its shape. Both values
+        /// are WPF units, and so is SystemParameters.WorkArea, so nothing is converted here.
+        /// </summary>
+        private static void ClampToWorkArea(ref double width, ref double height)
+        {
+            if (width < 60) width = 60;
+            if (height < 60) height = 60;
+            Rect work = SystemParameters.WorkArea;
+            if (work.Width <= 0 || work.Height <= 0) return;
+            double factor = Math.Min(1.0, Math.Min(work.Width / width, work.Height / height));
+            if (factor >= 1.0) return;
+            width = Math.Max(60, Math.Round(width * factor));
+            height = Math.Max(60, Math.Round(height * factor));
         }
 
         private void PlaceInitially()
@@ -1249,60 +1285,168 @@ namespace DshDesktopPet
         }
 
         /// <summary>
+        /// The work area of the monitor her window is on, in physical pixels. GetMonitorInfo reports
+        /// physical pixels at any DPI, which is the unit the window geometry is handled in.
+        /// </summary>
+        private bool TryWorkArea(out Native.MONITORINFO info)
+        {
+            info = new Native.MONITORINFO();
+            info.cbSize = Marshal.SizeOf(typeof(Native.MONITORINFO));
+            if (_hwnd == IntPtr.Zero) return false;
+            IntPtr monitor = Native.MonitorFromWindow(_hwnd, Native.MONITOR_DEFAULTTONEAREST);
+            return monitor != IntPtr.Zero && Native.GetMonitorInfo(monitor, ref info);
+        }
+
+        /// <summary>
         /// The work area of the pet's own monitor, in physical pixels — the space a bubble window may
         /// occupy. GetMonitorInfo reports physical pixels at any DPI; SystemParameters.WorkArea is
         /// already in DIPs, so it is only the fallback and is scaled to pixels, never divided again.
         /// </summary>
         private Rect PhysicalWorkArea()
         {
-            Native.RECT frame;
-            if (_hwnd != IntPtr.Zero && Native.GetWindowRect(_hwnd, out frame))
+            Native.MONITORINFO info;
+            if (TryWorkArea(out info))
             {
-                IntPtr monitor = Native.MonitorFromWindow(_hwnd, Native.MONITOR_DEFAULTTONEAREST);
-                var info = new Native.MONITORINFO();
-                info.cbSize = Marshal.SizeOf(typeof(Native.MONITORINFO));
-                if (monitor != IntPtr.Zero && Native.GetMonitorInfo(monitor, ref info))
-                {
-                    return new Rect(info.rcWork.Left, info.rcWork.Top,
-                        info.rcWork.Right - info.rcWork.Left, info.rcWork.Bottom - info.rcWork.Top);
-                }
+                return new Rect(info.rcWork.Left, info.rcWork.Top,
+                    info.rcWork.Right - info.rcWork.Left, info.rcWork.Bottom - info.rcWork.Top);
             }
             double scale = DpiScale();
             Rect dip = SystemParameters.WorkArea;
             return new Rect(dip.Left * scale, dip.Top * scale, dip.Width * scale, dip.Height * scale);
         }
 
-        /// <summary>Resize while keeping the bottom-centre point (the pet's feet) fixed.</summary>
+        /// <summary>
+        /// Resize her window to the size the page asks for, keeping the bottom-centre point (her feet)
+        /// fixed.
+        ///
+        /// Everything is measured and computed in device pixels from GetWindowRect and applied with a
+        /// single SetWindowPos. Writing Width, Height, Left and Top one after another made a layered
+        /// window that hosts a WebView2 child lay out and repaint at every intermediate size — and
+        /// re-anchor on a Left/Top that a native drag may have left behind — which is what looked like
+        /// the window twitching. A request larger than the work area is scaled down as a whole, so she
+        /// stays square instead of being squeezed on one axis and left with transparent side margins.
+        /// </summary>
         private void Resize(double width, double height)
         {
             if (width < 60) width = 60;
             if (height < 60) height = 60;
-            // Never grow past the work area: a window larger than the screen can
-            // never be placed fully on screen, which made the pet look offset.
-            Native.RECT screen;
-            if (Native.GetWindowRect(_hwnd, out screen))
+            if (_hwnd == IntPtr.Zero)
             {
-                IntPtr monitor = Native.MonitorFromWindow(_hwnd, Native.MONITOR_DEFAULTTONEAREST);
-                var info = new Native.MONITORINFO();
-                info.cbSize = Marshal.SizeOf(typeof(Native.MONITORINFO));
-                if (monitor != IntPtr.Zero && Native.GetMonitorInfo(monitor, ref info))
-                {
-                    double scale = DpiScale();
-                    width = Math.Min(width, Math.Max(160, (info.rcWork.Right - info.rcWork.Left) / scale));
-                    height = Math.Min(height, Math.Max(160, (info.rcWork.Bottom - info.rcWork.Top) / scale));
-                }
+                Width = width;
+                Height = height;
+                return;
             }
-            double centreX = Left + Width / 2.0;
-            double bottom = Top + Height;
-            Width = width;
-            Height = height;
-            Left = centreX - width / 2.0;
-            Top = bottom - height;
-            // Only a size change that would push the window fully off screen is corrected;
-            // a window the user parked off screen on purpose stays where it is.
-            if (!_allowOffscreen) ClampToScreen();
-            // Cell sizes in the touch mask are fractions of the window, so they change with it.
-            ApplyWindowRegion(true);
+
+            Native.RECT frame;
+            if (!Native.GetWindowRect(_hwnd, out frame)) return;
+            int oldWidth = frame.Right - frame.Left;
+            int oldHeight = frame.Bottom - frame.Top;
+            if (oldWidth <= 0 || oldHeight <= 0) return;
+
+            double scale = DpiScale();
+            int wantedWidth = (int)Math.Round(width * scale);
+            int wantedHeight = (int)Math.Round(height * scale);
+
+            // The work area is the room she really has; a window taller than it can never be placed
+            // fully on screen, which is what made her look offset and cut the top of her head off.
+            int workLeft = frame.Left;
+            int workTop = frame.Top;
+            int workRight = frame.Right;
+            int workBottom = frame.Bottom;
+            Native.MONITORINFO monitor;
+            if (TryWorkArea(out monitor))
+            {
+                workLeft = monitor.rcWork.Left;
+                workTop = monitor.rcWork.Top;
+                workRight = monitor.rcWork.Right;
+                workBottom = monitor.rcWork.Bottom;
+            }
+            int roomWidth = Math.Max(60, workRight - workLeft);
+            int roomHeight = Math.Max(60, workBottom - workTop);
+            double factor = Math.Min(1.0, Math.Min((double)roomWidth / wantedWidth, (double)roomHeight / wantedHeight));
+            int newWidth = Math.Max(60, (int)Math.Round(wantedWidth * factor));
+            int newHeight = Math.Max(60, (int)Math.Round(wantedHeight * factor));
+
+            // Bottom-centre anchor in device pixels: her feet stay on the same spot while she grows.
+            int left = frame.Left + (oldWidth - newWidth) / 2;
+            int top = frame.Bottom - newHeight;
+            // Only a size change that would push her off screen is corrected; a window the user parked
+            // off screen on purpose stays where it is.
+            if (!_allowOffscreen)
+            {
+                left = Math.Min(Math.Max(left, workLeft), Math.Max(workLeft, workRight - newWidth));
+                top = Math.Min(Math.Max(top, workTop), Math.Max(workTop, workBottom - newHeight));
+            }
+
+            if (left == frame.Left && top == frame.Top && newWidth == oldWidth && newHeight == oldHeight) return;
+
+            // The mask is a grid over the *old* frame; clipping with it after the size changed cuts
+            // the wrong cells and repaints the wrong shape, so it is dropped here and rebuilt from the
+            // page's next sample. Removing the region means "rectangular" for a moment, which only
+            // affects touch routing, never what is drawn.
+            _maskCells = null;
+            _regionSignature = null;
+            if (_touchMaskOn) Native.SetWindowRgn(_hwnd, IntPtr.Zero, false);
+
+            Native.SetWindowPos(_hwnd, IntPtr.Zero, left, top, newWidth, newHeight,
+                Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
+
+            // The bubbles are separate windows anchored to her frame, so they follow the new size now.
+            LayoutBubbles();
+            // Only worth a log line when the page asked for more than the screen can hold: a size
+            // the page picked itself is applied as asked, and a drag would otherwise log every frame.
+            if (factor < 1.0)
+            {
+                Emit("log", new Dictionary<string, object> { { "level", "info" }, { "m", string.Format(
+                    "resize {0:F0}x{1:F0} clamped to {2}x{3} (work {4}x{5}, dpi {6:F2})",
+                    width, height, newWidth, newHeight, roomWidth, roomHeight, scale) } });
+            }
+        }
+
+        /// <summary>
+        /// Everything the page needs but cannot measure: her real window geometry, the screen room she
+        /// has, and what one page pixel is worth in device pixels. `maxW`/`maxH` are the work area in
+        /// the same CSS pixels the page draws in — the ceiling its size slider has to stop at.
+        /// </summary>
+        private Dictionary<string, object> HostInfo()
+        {
+            double scale = DpiScale();
+            double width = Width;
+            double height = Height;
+            double left = Left;
+            double top = Top;
+            Native.RECT frame;
+            if (_hwnd != IntPtr.Zero && Native.GetWindowRect(_hwnd, out frame))
+            {
+                // Native moves (drag, resize) are the truth; the DIP properties only approximate them.
+                width = (frame.Right - frame.Left) / scale;
+                height = (frame.Bottom - frame.Top) / scale;
+                left = frame.Left / scale;
+                top = frame.Top / scale;
+            }
+            double roomWidth;
+            double roomHeight;
+            Native.MONITORINFO monitor;
+            if (TryWorkArea(out monitor))
+            {
+                roomWidth = (monitor.rcWork.Right - monitor.rcWork.Left) / scale;
+                roomHeight = (monitor.rcWork.Bottom - monitor.rcWork.Top) / scale;
+            }
+            else
+            {
+                Rect work = SystemParameters.WorkArea;
+                roomWidth = work.Width;
+                roomHeight = work.Height;
+            }
+            return new Dictionary<string, object>
+            {
+                { "t", "host-info" },
+                { "w", Math.Round(width, 1) }, { "h", Math.Round(height, 1) },
+                { "x", Math.Round(left, 1) }, { "y", Math.Round(top, 1) },
+                { "maxW", Math.Floor(roomWidth) }, { "maxH", Math.Floor(roomHeight) },
+                { "dpi", Math.Round(scale, 3) },
+                { "web", _web.ActualWidth + "x" + _web.ActualHeight }
+            };
         }
 
         private void SetInteractive(bool interactive)
@@ -1559,12 +1703,7 @@ namespace DshDesktopPet
                 case "viewport":
                     break;
                 case "host-info":
-                    var info = new Dictionary<string, object>
-                    {
-                        { "t", "host-info" },
-                        { "w", Width }, { "h", Height }, { "dpi", DpiScale() },
-                        { "web", _web.ActualWidth + "x" + _web.ActualHeight }
-                    };
+                    var info = HostInfo();
                     PostToPage(info);
                     Emit("host-info", info);
                     break;

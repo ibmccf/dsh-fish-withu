@@ -17,6 +17,10 @@
 - **识别方式可选**：默认用 DSH 内置的语音识别（本机 SenseVoice）；也可以填一个 OpenAI 兼容的
   `/v1/audio/transcriptions` 接口（multipart：`file` + `model` + `language`，Key 从环境变量读）。
   HTTP 接口只用于「按住说话」；唤醒词每 2.6 秒识别一次，固定走内置识别，否则接口会被一直调用。
+  接 DeepSeek 官方 ASR：地址填 `https://api.deepseek.com/v1/tools/asr`，模型名**留空**，写法与
+  OpenAI 的 `text` 返回一致（≤120 秒、WAV/Ogg Opus）；它没有语种参数，语言设成 `auto` 就不会发送。
+  Key 可以直接在设置里填一次（存进 DSH 凭据库，不写进 `settings.json`）；填了「API Key 环境变量」时
+  优先用那个变量。
 - **唤醒词（实验性）**：设置里先打开「常听唤醒词」（默认关闭，关着时麦克风不开），再填一个词；
   识别到后她会先回一句话再开始听；3 秒内没有可发送的
   内容（咳嗽、关门声、她自己的提示语）就安静退出，只有唤醒词这条路径会这样，按住说话仍然由松手结束。

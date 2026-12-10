@@ -13,6 +13,8 @@ import { ensureHelper, resolveDataDir, runUnzip, startHelper } from './lib/helpe
 import { Live2d } from './lib/live2d.js'
 import { createPetServer } from './lib/server.js'
 import { plainText, splitText, stripCues, stripMarkers } from './lib/text.js'
+import { manageAsrCredential, readAsrKey } from './lib/asr-credentials.js'
+import { manageTtsCredential, readTtsKey } from './lib/tts-credentials.js'
 
 export const name = 'fish-withu'
 export { Config }
@@ -154,10 +156,14 @@ export function apply(ctx, config) {
         ]
         // Open at the configured size. Starting at a fixed 480 made the page ask for
         // its real size a moment later, which showed up as a jump/flicker at launch;
-        // 480 is the page's BASE × 2 and the extra 80 is its bubble/menu headroom.
-        const box = Math.round(480 * Math.min(5, Math.max(0.25, Number(runtime.snapshot.scale) || 1)))
-        args.push('--w', String(box), '--h', String(box + 80))
-        log('info', `pet window ${box}x${box + 80} (scale ${runtime.snapshot.scale})`)
+        // 480 is the page's BASE × 2. There is no extra bubble headroom any more: the
+        // speech bubble is a window of its own, and the old +80 was what pushed the
+        // window past the screen height at large scales. The host fits the request to
+        // the work area (only it knows the monitor), so an oversized stored value
+        // opens at the screen's limit instead of taller than the display.
+        const box = Math.round(480 * Math.min(5, Math.max(0.3, Number(runtime.snapshot.scale) || 1)))
+        args.push('--w', String(box), '--h', String(box))
+        log('info', `pet window ${box}x${box} (scale ${runtime.snapshot.scale})`)
         if (Number.isFinite(x) && Number.isFinite(y)) args.push('--x', String(x), '--y', String(y))
         if (process.env.DSH_DESKTOP_PET_DEVTOOLS === '1') args.push('--devtools', '1')
         runtime.ready = false
@@ -309,11 +315,7 @@ export function apply(ctx, config) {
   async function providerKey(provider) {
     const store = ctx.get('credentials')
     if (!store) throw new Error('The credential store is unavailable')
-    // The package used to be called dsh-desktop-pet. New keys are written under the new name, but
-    // keep reading the old record so an upgraded install does not lose its TTS key.
-    const record = await store.readRecord(`dsh-fish-withu/tts-${provider}`)
-      ?? await store.readRecord(`dsh-desktop-pet/tts-${provider}`)
-    const key = record && record.kind === 'api-key' ? record.key : undefined
+    const key = await readTtsKey(store, provider)
     if (!key) throw new Error('No API key is stored for this provider')
     return key
   }
@@ -380,25 +382,7 @@ export function apply(ctx, config) {
     if (!hex) throw new Error('MiniMax returned no audio')
     return { __binary: Buffer.from(hex, 'hex'), contentType: 'audio/mpeg' }
   }
-  const providers = new Set(['minimax', 'azure'])
-  async function ttsCredential(body) {
-    if (!providers.has(body?.provider)) throw new Error('Unknown speech provider')
-    const store = ctx.get('credentials')
-    if (!store) return { configured: false, writable: false }
-    const key = `dsh-fish-withu/tts-${body.provider}`
-    try {
-      if (body.action === 'set') {
-        const secret = typeof body.secret === 'string' ? body.secret.trim() : ''
-        if (!secret || secret.length > 4096 || /\s/.test(secret)) throw new Error('Invalid key')
-        await store.modifyRecord(key, async () => ({ kind: 'api-key', key: secret }))
-      } else if (body.action === 'remove') await store.deleteRecord(key)
-      else if (body.action !== 'status') throw new Error('Unknown credential action')
-      const { configured, writable } = await store.describeRecord(key)
-      return { configured, writable }
-    } catch {
-      throw new Error('Could not manage speech credentials')
-    }
-  }
+  const ttsCredential = body => manageTtsCredential(ctx.get('credentials'), body)
 
   // ---- push-to-talk ------------------------------------------------------
 
@@ -539,11 +523,17 @@ export function apply(ctx, config) {
     if (endpoint.protocol !== 'http:' && endpoint.protocol !== 'https:') throw new Error('语音识别接口必须是 http 或 https')
     const form = new FormData()
     form.append('file', new Blob([wav], { type: 'audio/wav' }), 'speech.wav')
-    form.append('model', String(settings.asrModel || 'whisper-1'))
+    // The model name is optional: DeepSeek's /v1/tools/asr takes only `file`, and rejecting an
+    // unknown field there would break a request that is perfectly valid without it.
+    const model = String(settings.asrModel || '').trim()
+    if (model) form.append('model', model)
     const language = String(settings.language || '').trim()
     if (language && language !== 'auto') form.append('language', language)
     const headers = {}
-    const key = settings.asrApiKeyEnv ? process.env[settings.asrApiKeyEnv] : undefined
+    // The key comes from the named environment variable when one is configured, otherwise from the
+    // DSH credential store (the settings panel can save it there, so nothing lands in settings.json).
+    const envName = String(settings.asrApiKeyEnv || '').trim()
+    const key = envName ? process.env[envName] : await readAsrKey(ctx.get('credentials'))
     if (key) headers.authorization = `Bearer ${key}`
     const response = await fetch(endpoint, {
       method: 'POST',
@@ -609,6 +599,7 @@ export function apply(ctx, config) {
 
   const handlers = {
     'tts-credential': ttsCredential,
+    'asr-credential': body => manageAsrCredential(ctx.get('credentials'), body),
     state: () => state(),
     hello: body => { runtime.pageReady = true; log('info', `pet page connected (webgl=${body.webgl === true} viewport=${body.viewport ?? '?'})`); return { ok: true } },
     say: body => say(body.text, { interrupt: body.interrupt === true }),
