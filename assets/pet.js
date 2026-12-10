@@ -9,6 +9,12 @@
  *   page -> host   : window.chrome.webview.postMessage(JSON)  (move, hit, speak)
  *   host -> page   : window.chrome.webview 'message' event    (voices, speech-end, folder)
  */
+import { createWakeUtterance, WAKE_WINDOW_MS, wakeWindow } from './wake-audio.js'
+import { createMicMeter } from './mic-meter.js'
+import { isBubbleLeadWindow, nextSpeechSegment, prepareSpeechBatch } from './bubble-queue.js'
+import { createSpeechLookahead } from './speech-lookahead.js'
+import { createBubbleReveal } from './bubble-reveal.js'
+
 (() => {
   'use strict'
 
@@ -30,13 +36,21 @@
 
   const TEXT = {
     zh: {
-      settings: '设置', hide: '隐藏桌宠', quit: '退出桌宠', saySomething: '说点什么…',
+      settings: '设置', hide: '隐藏桌宠', restart: '重启桌宠', quit: '退出桌宠', saySomething: '说点什么…',
+      restartStarting: '正在重启桌宠…', restartFailed: '无法重启桌宠：{e}',
+      menuVoiceTarget: '语音预计发送到', menuVoiceWakeTarget: '唤醒语音预计发送到',
+      menuVoiceLoading: '正在查询…', menuVoiceUnavailable: '无可用会话', menuVoiceDisabled: '未开启语音发送', menuVoiceUnknown: '暂无法查询',
       title: '桌宠设置', close: '关闭', apply: '完成',
       sAppearance: '外观', scale: '大小', opacity: '不透明度', topmost: '始终置顶', clickThrough: '鼠标穿透（锁定）',
       sBubble: '气泡', bubbleMaxChars: '每段字数', bubbleMsPerChar: '每字停留 (ms)',
       bubbleAlign: '水平位置', alignCenter: '居中', alignLeft: '靠左', alignRight: '靠右',
       sBubbleOut: '输出气泡（她说话，位于头顶）', sBubbleIn: '输入气泡（麦克风，位于胸前）',
-      bubbleAnchor: '垂直位置（0=头顶 1=脚下）',
+      preventBubbleInterrupt: '气泡防打断', preventBubbleInterruptNote: '开启后，新消息按顺序等待当前气泡显示和播报结束。',
+      bubbleLeadSeconds: '提前切换时间（秒）', bubbleLeadNote: '0 为关闭。只在同一条长消息内提前显示下一泡，不截断语音；适用于 HTTP / MiniMax，系统语音不提前。',
+      bubbleLeadNeedsReload: '当前运行的插件还不支持此设置。请完全退出并重新打开 DSH（不是只点「重启桌宠」）。',
+      bubbleLeadNotSaved: '提前切换时间未保存：桌宠没有确认新值，请重试。',
+      micWaitForSpeech: '桌宠正在播报，等播完后再按住说话。', ttsQueued: '试听已提交到桌宠队列。',
+      bubbleAnchor: '垂直位置', bubbleAnchorNote: '0 表示头顶，1 表示脚下。',
       bubbleOffsetX: '左右偏移 (px)', bubbleOffsetY: '距顶部 (px)', bubbleFontSize: '字号 (px)',
       bubbleVoiceMaxChars: '输入气泡字数上限',
       bubbleFont: '字体', fontDefault: '默认', bubbleColor: '文字颜色', bubbleBg: '气泡背景色',
@@ -44,6 +58,7 @@
       sVoice: '语音 (TTS)', ttsMode: '模式', ttsOff: '关闭', ttsSapi: '系统语音（离线）', ttsHttp: 'HTTP 接口',
       ttsVoice: '音色', ttsDefaultVoice: '默认', ttsRate: '语速', ttsVolume: '音量',
       ttsUrl: '接口地址 (POST)', ttsModel: '模型', ttsVoiceId: '音色 ID', ttsKeyEnv: 'API Key 环境变量', ttsGroupId: 'GroupId',
+      ttsGroupIdNote: 'MiniMax GroupId，可留空。',
       ttsEmotion: '情绪', ttsEmotionDefault: '跟随音色默认', ttsEmotionHappy: '开心', ttsEmotionSad: '悲伤', ttsEmotionAngry: '生气',
       ttsEmotionFearful: '害怕', ttsEmotionDisgusted: '厌恶', ttsEmotionSurprised: '惊讶', ttsEmotionCalm: '平静',
       ttsTry: '试听', ttsTrying: '正在朗读…',
@@ -53,16 +68,19 @@
       live2dSamplePick: '官方示例模型', live2dDownloadCore: '下载运行时', live2dDownloadModel: '下载示例模型',
       live2dPickModel: '选择模型文件夹…', live2dPickCore: '选择运行时文件夹…', live2dClear: '清除',
       live2dScale: '模型缩放', live2dOffsetY: '垂直偏移',
-      touchMask: '触控区域裁切（只在轮廓内挡触控）',
+      touchMask: '触控区域裁切', touchMaskNote: '只在桌宠轮廓内拦截触控。',
       live2dNotice: '本内容使用了 Live2D Inc. 拥有版权的样本数据，样本数据的使用遵循 Live2D Inc. 规定的条款与条件。本内容由作者自行制作。',
       live2dWorking: '正在处理…', pickModelTitle: '选择包含 *.model3.json 的文件夹', pickCoreTitle: '选择包含 live2dcubismcore.min.js 的文件夹',
       sApi: '接口', apiNote: '在 DSH 对话里输入 /desktop-pet 文字，或让模型调用 pet_say 工具，桌宠就会用气泡说出来。',
       tabLook: '外观', tabBubble: '气泡', tabSound: '声音', tabModel: '模型', tabVoice: '语音输入', tabApi: '接口',
       sPhysics: '物理', physSway: '拖拽滞后幅度 (°)', physStiffness: '回弹刚度', physDamping: '回弹阻尼',
       physBreath: '待机呼吸', physDrift: '待机摆动幅度', physGaze: '视线跟随', physHeadFollow: '头部跟随', physMouth: '张嘴幅度',
-      sVoiceInput: '语音输入（按住说话）', voiceEnabled: '按住她说话', voiceWake: '唤醒词（实验性，留空关闭）', voiceCue: '开始听时说的话', voiceWakeIdle: '唤醒后等待多久没内容就退出 (ms)', voiceWakeEnabled: '常听唤醒词（会一直占用麦克风）',
-      voiceTarget: '语音发送到', voiceTargetAuto: '自动（最近在用的会话）', voiceTargetMissing: '（已关闭的会话）',
-      voiceTargetNote: '识别出的这段话发到哪个会话。● 是最近有过动静的那个，「自动」就发给它；不顺眼就直接选定一个。',
+      sVoiceInput: '语音输入（按住说话）', voiceEnabled: '按住她说话', voiceWake: '唤醒词', voiceWakeNote: '实验功能；留空关闭唤醒。', voiceCue: '开始听时说的话', voiceWakeIdle: '唤醒后等待时间 (ms)', voiceWakeIdleNote: '唤醒后，如果这段时间内没有听到可发送的内容，就退出倾听。', voiceWakeEnabled: '常听唤醒词（会一直占用麦克风）',
+      voiceWakePinyin: '按拼音匹配唤醒词', voiceWakePinyinNote: '适用于两个及以上汉字，不区分普通话声调。例如「大飞鱼」也能唤醒「大肥鱼」，但可能增加误唤醒。',
+      voiceWakeStandalone: '仅单独说唤醒词时唤醒', voiceWakeStandaloneNote: '先单独说唤醒词，等提示语说完（不播报时，等显示「在听…」）再说指令；可和拼音匹配一起开启。',
+      voiceTarget: '语音发送到', voiceTargetAuto: '自动（最近在用的会话）', voiceTargetWeb: '自动（最近选中的会话）', voiceTargetMissing: '（已关闭的会话）',
+      voiceTargetNote: '● 表示最近处理过消息的会话。「最近选中」跟随你在 DSH 中点开的会话，不用先发消息。',
+      voiceTargetWebUnavailable: '未发送：请先在 DSH 打开一个可发送的会话',
       voiceDevice: '麦克风', voiceDeviceAuto: '系统默认', voiceDeviceMissing: '（已拔出的设备）', voiceDeviceN: '麦克风',
       asrMode: '识别方式', asrDsh: 'DSH 内置语音识别', asrHttp: 'HTTP 接口（OpenAI 兼容）',
       asrUrl: '识别接口地址 (POST)', asrModel: '模型', asrKeyEnv: 'API Key 环境变量', asrModelHint: 'whisper-1（留空则不发送）',
@@ -70,7 +88,10 @@
       asrKeySaved: '已保存到凭据库。', asrKeyMissing: '还没有保存。', asrKeyReadOnly: '凭据库是只读的，无法保存。', asrKeyStatusUnknown: '无法读取凭据状态。',
       asrNote: '接口按 OpenAI 的 /v1/audio/transcriptions 约定接收 multipart（file + model + language），返回 JSON 里的 text。',
       voiceDeviceNote: '识别用的是这里的麦克风。如果听到的是游戏/系统声音，多半是默认设备被设成了立体声混音。',
-      voiceDeviceHidden: '设备名要先「按住说话」授权一次才会显示；先随便说一句，再打开设置。',
+      voiceDeviceHidden: '如果设备名未显示，可先点「测试麦克风」授权。',
+      micLevel: '输入响度', micTest: '测试麦克风', micStop: '停止测试',
+      micIdle: '测试只在本机显示响度，不录音、不发送。', micStarting: '正在打开麦克风…',
+      micRunning: '请说句话，观察响度条。', micError: '无法读取所选麦克风，请检查设备和系统权限。',
       voiceLastSend: '上次发送：', voiceLastSendNone: '上次发送：还没有记录（先说一句）。',
       allowOffscreen: '允许移出屏幕（贴边更近）',
       resetPosition: '恢复默认位置', hidden: '桌宠已隐藏，可在 DSH 里用 /desktop-pet show 重新显示。',
@@ -80,13 +101,21 @@
       voiceNoMic: '拿不到麦克风，检查系统权限', voiceNotSent: '已识别，但没有可发送的会话',
     },
     en: {
-      settings: 'Settings', hide: 'Hide pet', quit: 'Quit pet', saySomething: 'Say something…',
+      settings: 'Settings', hide: 'Hide pet', restart: 'Restart pet', quit: 'Quit pet', saySomething: 'Say something…',
+      restartStarting: 'Restarting the pet…', restartFailed: 'Could not restart the pet: {e}',
+      menuVoiceTarget: 'Speech destination', menuVoiceWakeTarget: 'Wake-word speech destination',
+      menuVoiceLoading: 'Checking…', menuVoiceUnavailable: 'No available conversation', menuVoiceDisabled: 'Speech sending is off', menuVoiceUnknown: 'Couldn’t check destination',
       title: 'Pet settings', close: 'Close', apply: 'Done',
       sAppearance: 'Appearance', scale: 'Size', opacity: 'Opacity', topmost: 'Always on top', clickThrough: 'Mouse pass-through (lock)',
       sBubble: 'Bubble', bubbleMaxChars: 'Characters per bubble', bubbleMsPerChar: 'Ms per character',
       bubbleAlign: 'Horizontal position', alignCenter: 'Center', alignLeft: 'Left', alignRight: 'Right',
       sBubbleOut: 'Output bubble (her speech, above her head)', sBubbleIn: 'Input bubble (microphone, on her chest)',
-      bubbleAnchor: 'Vertical anchor (0 = top of head, 1 = feet)',
+      preventBubbleInterrupt: 'Prevent bubble interruptions', preventBubbleInterruptNote: 'New messages wait in order until the current bubble finishes displaying and speaking.',
+      bubbleLeadSeconds: 'Switch bubble early (seconds)', bubbleLeadNote: '0 turns this off. Only previews the next part of the same message without cutting off audio. Works with HTTP and MiniMax, not system voices.',
+      bubbleLeadNeedsReload: 'The running plugin does not support this setting. Quit and reopen DSH completely; restarting just the pet is not enough.',
+      bubbleLeadNotSaved: 'Bubble lead time was not saved: the pet did not confirm the new value. Try again.',
+      micWaitForSpeech: 'Wait for the pet to finish speaking before holding to talk.', ttsQueued: 'Sample submitted to the pet’s speech queue.',
+      bubbleAnchor: 'Vertical anchor', bubbleAnchorNote: '0 means the top of the head; 1 means the feet.',
       bubbleOffsetX: 'Side offset (px)', bubbleOffsetY: 'Distance from top (px)', bubbleFontSize: 'Font size (px)',
       bubbleVoiceMaxChars: 'Input bubble character limit',
       bubbleFont: 'Font', fontDefault: 'Default', bubbleColor: 'Text colour', bubbleBg: 'Bubble background',
@@ -94,6 +123,7 @@
       sVoice: 'Voice (TTS)', ttsMode: 'Mode', ttsOff: 'Off', ttsSapi: 'System voice (offline)', ttsHttp: 'HTTP endpoint',
       ttsVoice: 'Voice', ttsDefaultVoice: 'Default', ttsRate: 'Speed', ttsVolume: 'Volume',
       ttsUrl: 'Endpoint (POST)', ttsModel: 'Model', ttsVoiceId: 'Voice ID', ttsKeyEnv: 'API key env var', ttsGroupId: 'GroupId',
+      ttsGroupIdNote: 'Optional MiniMax GroupId.',
       ttsEmotion: 'Emotion', ttsEmotionDefault: "Voice default", ttsEmotionHappy: 'Happy', ttsEmotionSad: 'Sad', ttsEmotionAngry: 'Angry',
       ttsEmotionFearful: 'Fearful', ttsEmotionDisgusted: 'Disgusted', ttsEmotionSurprised: 'Surprised', ttsEmotionCalm: 'Calm',
       ttsTry: 'Try', ttsTrying: 'Speaking…',
@@ -103,16 +133,19 @@
       live2dSamplePick: 'Official sample model', live2dDownloadCore: 'Download runtime', live2dDownloadModel: 'Download sample model',
       live2dPickModel: 'Pick model folder…', live2dPickCore: 'Pick runtime folder…', live2dClear: 'Clear',
       live2dScale: 'Model scale', live2dOffsetY: 'Vertical offset',
-      touchMask: 'Clip to her silhouette (empty area lets touch through)',
+      touchMask: 'Clip to her silhouette', touchMaskNote: 'Only the visible pet silhouette intercepts pointer input.',
       live2dNotice: 'This content uses sample data owned and copyrighted by Live2D Inc. The sample data are utilized in accordance with terms and conditions set by Live2D Inc. This content itself is created at the author\'s sole discretion.',
       live2dWorking: 'Working…', pickModelTitle: 'Select the folder that contains *.model3.json', pickCoreTitle: 'Select the folder that contains live2dcubismcore.min.js',
       sApi: 'Interface', apiNote: 'Type /desktop-pet <text> in a DSH conversation, or let the model call the pet_say tool, and the pet shows it in a bubble.',
       tabLook: 'Look', tabBubble: 'Bubble', tabSound: 'Sound', tabModel: 'Model', tabVoice: 'Speech', tabApi: 'API',
       sPhysics: 'Physics', physSway: 'Drag lag (°)', physStiffness: 'Spring stiffness', physDamping: 'Spring damping',
       physBreath: 'Idle breathing', physDrift: 'Idle sway', physGaze: 'Gaze follow', physHeadFollow: 'Head follow', physMouth: 'Mouth openness',
-      sVoiceInput: 'Speech input (hold to talk)', voiceEnabled: 'Hold the pet to talk', voiceWake: 'Wake word (experimental; empty turns it off)', voiceCue: 'Line when listening starts', voiceWakeIdle: 'Leave after this much silence (ms)', voiceWakeEnabled: 'Listen for the wake word (keeps the microphone open)',
-      voiceTarget: 'Send speech to', voiceTargetAuto: 'Automatic (most recently used)', voiceTargetMissing: '(conversation closed)',
-      voiceTargetNote: 'Which conversation a transcript goes to. ● marks the one that was used last, and Automatic follows it.',
+      sVoiceInput: 'Speech input (hold to talk)', voiceEnabled: 'Hold the pet to talk', voiceWake: 'Wake word', voiceWakeNote: 'Experimental. Leave blank to turn off wake word detection.', voiceCue: 'Line when listening starts', voiceWakeIdle: 'Wait time after waking (ms)', voiceWakeIdleNote: 'Stop listening if there is nothing to send within this time after waking.', voiceWakeEnabled: 'Listen for the wake word (keeps the microphone open)',
+      voiceWakePinyin: 'Match wake word by pinyin', voiceWakePinyinNote: 'For two or more Chinese characters. Matches Mandarin homophones without checking tones, which may cause false wakes.',
+      voiceWakeStandalone: 'Only wake when the wake word is said on its own', voiceWakeStandaloneNote: 'Say the wake word on its own, then wait for the spoken cue to finish (or for “Listening…” if silent) before giving a command. Works with pinyin matching.',
+      voiceTarget: 'Send speech to', voiceTargetAuto: 'Automatic (most recently used)', voiceTargetWeb: 'Automatic (most recently selected)', voiceTargetMissing: '(conversation closed)',
+      voiceTargetNote: '● marks the conversation that last processed a message. “Most recently selected” follows the conversation you open in DSH, even before you send a message.',
+      voiceTargetWebUnavailable: 'Not sent: open a conversation in DSH first',
       voiceDevice: 'Microphone', voiceDeviceAuto: 'System default', voiceDeviceMissing: '(device unplugged)', voiceDeviceN: 'Microphone',
       asrMode: 'Recognition', asrDsh: "DSH's own speech service", asrHttp: 'HTTP endpoint (OpenAI-compatible)',
       asrUrl: 'Endpoint (POST)', asrModel: 'Model', asrKeyEnv: 'API key env var', asrModelHint: 'whisper-1 (empty = not sent)',
@@ -120,7 +153,10 @@
       asrKeySaved: 'Saved in the credential store.', asrKeyMissing: 'Nothing saved yet.', asrKeyReadOnly: 'The credential store is read-only.', asrKeyStatusUnknown: 'Could not read the credential status.',
       asrNote: 'The endpoint is called like OpenAI\'s /v1/audio/transcriptions: multipart with file, model and language, and its JSON `text` is used.',
       voiceDeviceNote: 'The microphone the recogniser records. If you hear the game or system sound instead, the default device is probably "Stereo Mix".',
-      voiceDeviceHidden: 'Device names appear after the pet has been allowed to use the microphone once — hold to talk once, then reopen the settings.',
+      voiceDeviceHidden: 'If device names are hidden, try “Test microphone” to grant access.',
+      micLevel: 'Input level', micTest: 'Test microphone', micStop: 'Stop test',
+      micIdle: 'This test shows levels locally. It does not record or send audio.', micStarting: 'Opening microphone…',
+      micRunning: 'Speak to see the input level.', micError: 'Could not read the selected microphone. Check the device and system permissions.',
       voiceLastSend: 'Last send:', voiceLastSendNone: 'Last send: nothing yet — say something first.',
       allowOffscreen: 'Allow moving off screen (closer to the edge)',
       resetPosition: 'Reset position', hidden: 'Pet hidden. Use /desktop-pet show in DSH to bring it back.',
@@ -136,9 +172,13 @@
   let cfg = null
   let queue = []
   let current = null
-  let advanceTimer = null
+  let currentPlayback = null
+  let queuedPreview = null
   let panelOpen = false
   let panelNote = null
+  let bubbleProtectionError = ''
+  const bubbleLeadSave = { pending: null, error: '' }
+  let ttsTestNote = ''
   let busy = false
   // Sliders currently held down. A range input does not capture the mouse pointer, so the release can
   // land anywhere on the page; one listener for all of them ends every drag, and the settings panel
@@ -279,6 +319,7 @@
 
   function applyConfig(before) {
     if (!cfg) return
+    if (before && speechVoiceKey(before.tts) !== speechVoiceKey(cfg.tts)) speechLookahead.cancel()
     if (settingsWindow) {
       panelOpen = true
       document.getElementById('stage').classList.add('hidden')
@@ -1444,38 +1485,56 @@
 
   function waitSpeech(id, timeoutMs) {
     return new Promise(resolve => {
-      const timer = setTimeout(() => { speechWaiters.delete(id); resolve(false) }, timeoutMs)
-      speechWaiters.set(id, ok => { clearTimeout(timer); resolve(ok) })
+      const finish = ok => { clearTimeout(timer); speechWaiters.delete(id); resolve(ok) }
+      const timer = setTimeout(() => finish(false), timeoutMs)
+      speechWaiters.set(id, finish)
     })
   }
 
-  async function speakChunk(chunk) {
+  async function speakChunk(chunk, playback = {}) {
     const tts = cfg.tts || {}
     // What the voice reads may differ from what the bubble shows: `speech` keeps the sound markers
     // ((喷嚏), <#0.4#>) that the plugin strips out of the displayed text.
-    const spoken = chunk.speech || chunk.text
+    const spoken = spokenText(chunk)
     // Voice volume is its own gain, up to a 2× boost; it is not tied to the click-sound slider.
     const volume = clamp(Number(tts.volume) ?? 0.8, 0, 2)
     if (tts.mode === 'sapi') {
       const id = `s${++idCounter}`
       const done = waitSpeech(id, Math.max(8000, spoken.length * 600))
-      if (!sendHost({ t: 'speak', id, text: spoken, voice: tts.voice || '', rate: Number(tts.rate) || 1, volume })) return { seconds: 0 }
+      if (!sendHost({ t: 'speak', id, text: spoken, voice: tts.voice || '', rate: Number(tts.rate) || 1, volume })) {
+        speechWaiters.get(id)?.(false)
+        return { seconds: 0 }
+      }
       setTalking(true)
-      await done
-      setTalking(false)
+      playback.onStart?.()
+      const cancelWait = () => speechWaiters.get(id)?.(false)
+      playback.signal?.addEventListener('abort', cancelWait, { once: true })
+      try { await done }
+      finally {
+        playback.signal?.removeEventListener('abort', cancelWait)
+        if (!playback.signal?.aborted) setTalking(false)
+      }
       return { seconds: 0 }
     }
-    if (tts.mode === 'http' || tts.mode === 'minimax') {
-      setTalking(true)
+    if (usesHttpSpeech(tts)) {
       try {
-        // The clip's real length is what the bubble should stay for, so hand it back to `advance`.
-        const seconds = await playHttpSpeech(spoken, volume, chunk.emotion)
+        const voiceKey = speechVoiceKey(tts)
+        const cached = playback.signal ? await speechLookahead.take(chunk, voiceKey, playback.signal) : null
+        playback.signal?.throwIfAborted()
+        const prepared = cached ?? await prepareHttpSpeech(chunk, playback.signal)
+        playback.signal?.throwIfAborted()
+        // Prepare at most one continuation, independently of the bubble lead-time setting.
+        if (playback.signal && voiceKey === speechVoiceKey(cfg.tts)) speechLookahead.prime(playback.next, voiceKey)
+        const seconds = await playHttpSpeech(prepared, volume, {
+          ...playback,
+          onStart: () => { setTalking(true); playback.onStart?.() },
+        })
         return { seconds: Number(seconds) || 0 }
       } catch (error) {
-        report('warn', `tts: ${error && error.message || error}`)
+        if (!playback.signal?.aborted) report('warn', `tts: ${error && error.message || error}`)
         return { seconds: 0 }
       } finally {
-        setTalking(false)
+        if (!playback.signal?.aborted) setTalking(false)
       }
     }
   }
@@ -1491,39 +1550,64 @@
     return curve
   }
 
-  async function playHttpSpeech(text, volume, emotion) {
+  const spokenText = chunk => chunk.speech || chunk.text
+  const usesHttpSpeech = tts => tts.mode === 'http' || tts.mode === 'minimax'
+  const speechVoiceKey = tts => JSON.stringify(tts)
+  const speechLookahead = createSpeechLookahead(prepareHttpSpeech)
+
+  async function prepareHttpSpeech(chunk, signal) {
+    const text = spokenText(chunk)
+    const { emotion } = chunk
     const response = await fetch(`api/tts?token=${encodeURIComponent(token)}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       // `emotion` is a per-line tone for MiniMax; without it the plugin's configured tone applies.
       body: JSON.stringify(emotion ? { text, emotion } : { text }),
-      credentials: 'same-origin',
+      credentials: 'same-origin', signal,
     })
     if (!response.ok) throw new Error(`HTTP ${response.status}`)
     const buffer = await response.arrayBuffer()
+    signal?.throwIfAborted()
     const context = getAudioContext()
+    if (!context) return { buffer }
+    const audioBuffer = await context.decodeAudioData(buffer)
+    signal?.throwIfAborted()
+    return { audioBuffer, context }
+  }
+
+  async function playHttpSpeech({ buffer, audioBuffer, context }, volume, { onProgress, onStart, signal } = {}) {
+    signal?.throwIfAborted()
     if (!context) {
       // No WebAudio: fall back to the element, which cannot exceed its own gain.
       const url = URL.createObjectURL(new Blob([buffer], { type: 'audio/mpeg' }))
+      const audio = new Audio(url)
+      const progress = () => onProgress?.(audio.duration, audio.currentTime)
+      let abort
       try {
         await new Promise((resolve, reject) => {
-          const audio = new Audio(url)
+          abort = () => { audio.pause(); reject(signal.reason) }
+          signal?.addEventListener('abort', abort, { once: true })
           audio.volume = Math.min(1, volume)
+          let started = false
+          audio.onplaying = () => {
+            if (!started) { started = true; onStart?.() }
+            progress()
+          }
+          audio.ontimeupdate = progress
           audio.onended = () => resolve()
           audio.onerror = () => reject(new Error('audio playback failed'))
           const play = audio.play()
           if (play && play.catch) play.catch(() => reject(new Error('audio playback failed')))
         })
-      } finally { URL.revokeObjectURL(url) }
+      } finally {
+        signal?.removeEventListener('abort', abort)
+        audio.onplaying = audio.ontimeupdate = audio.onended = audio.onerror = null
+        URL.revokeObjectURL(url)
+      }
       return
     }
 
-    // Decode so the clip can be normalised: a quiet source still plays at the
-    // configured loudness instead of staying quiet at full slider.
-    const audioBuffer = await new Promise((resolve, reject) => {
-      const task = context.decodeAudioData(buffer.slice(0), resolve, () => reject(new Error('audio decode failed')))
-      if (task && task.then) task.then(resolve, () => reject(new Error('audio decode failed')))
-    })
+    // A quiet decoded clip still plays at the configured loudness.
     let peak = 0
     let squares = 0
     let count = 0
@@ -1561,22 +1645,33 @@
     const tick = () => {
       if (audioMouth !== mouth) return
       const elapsed = (context.currentTime - mouth.startedAt) * 1000
+      onProgress?.(audioBuffer.duration, elapsed / 1000)
       const index = Math.floor(Math.max(0, elapsed) / mouth.stepMs)
       mouthLevel = index < mouth.frames.length ? mouth.frames[index] : 0
       requestAnimationFrame(tick)
     }
+    let abort
     try {
       await new Promise((resolve, reject) => {
         source.onended = () => resolve()
+        abort = () => {
+          try { source.stop() } catch { /* source already ended */ }
+          reject(signal.reason)
+        }
+        signal?.addEventListener('abort', abort, { once: true })
         try {
           source.start()
           mouth.startedAt = context.currentTime
+          onStart?.()
           tick()
         } catch (error) { reject(error) }
       })
     } finally {
-      audioMouth = null
-      mouthLevel = 0
+      signal?.removeEventListener('abort', abort)
+      if (audioMouth === mouth) {
+        audioMouth = null
+        mouthLevel = 0
+      }
       try { source.disconnect(); gain.disconnect(); shaper.disconnect() } catch {}
     }
     report('info', `voice gain=${gainValue.toFixed(2)} rms=${rms.toFixed(3)} peak=${peak.toFixed(2)} frames=${mouth.frames.length}`)
@@ -1628,63 +1723,117 @@
   // One reveal at a time: the rAF loop stops as soon as `reveal` no longer points at its state.
   let reveal = null
 
-  function startReveal(model, cues) {
-    const state = { model, cues: cues || [], fired: 0, started: performance.now(), shown: -1, done: model.plain.length === 0 }
+  function startReveal(model, cues, { previewRemaining = null, deferCues = false, hideTrailingPunctuation = false } = {}) {
+    const state = createBubbleReveal({
+      model, cues, deferCues, hideTrailingPunctuation, started: performance.now(),
+      shownAt: window.PetTimeline?.shownAt ?? (line => [...line.plain].length),
+    })
     reveal = state
-    const tick = () => {
-      if (reveal !== state) return
-      const elapsed = performance.now() - state.started
-      const shown = window.PetTimeline ? window.PetTimeline.shownAt(state.model, elapsed) : state.model.plain.length
-      if (shown !== state.shown) {
-        state.shown = shown
-        setBubbleText(state.model.plain.slice(0, shown))
-        // A cue fires when the reveal reaches the word it stood in front of.
-        while (state.fired < state.cues.length && state.cues[state.fired].at <= shown) {
-          const cue = state.cues[state.fired++]
-          runCue(cue.tokens, cue.hold)
-        }
-      }
-      if (shown < state.model.plain.length) requestAnimationFrame(tick)
-      else { state.done = true; setBubbleText(state.model.plain) }
+    let waitingForFirstCharacter = previewRemaining !== null
+    let framePending = false
+    const schedule = () => {
+      if (!framePending) { framePending = true; requestAnimationFrame(tick) }
     }
-    requestAnimationFrame(tick)
+    function tick() {
+      framePending = false
+      if (reveal !== state) return
+      const { text, due, pending } = state.frame(performance.now())
+      if (waitingForFirstCharacter) {
+        // The native bubble hides on an empty string. Keep the old bubble until the first character.
+        if (text) {
+          waitingForFirstCharacter = false
+          showBubble(text, previewRemaining)
+        }
+      } else if (text !== null) setBubbleText(text)
+      for (const cue of due) runCue(cue.tokens, cue.hold)
+      if (pending) schedule()
+    }
+    state.beginCues = () => { state.activateCues(performance.now()); schedule() }
+    schedule()
     return state
   }
 
+  const preventsBubbleInterrupt = () => cfg?.bubble?.speech?.preventInterrupt === true
+
   function enqueue(batch) {
-    const chunks = Array.isArray(batch.chunks) ? batch.chunks.filter(chunk => chunk && typeof chunk.text === 'string' && chunk.text.length > 0) : []
-    if (batch.interrupt) clearQueue()
-    queue.push(...chunks)
-    if (!current) advance()
+    const { chunks, replace } = prepareSpeechBatch(batch, {
+      preventInterrupt: preventsBubbleInterrupt(),
+      busy: current !== null,
+    })
+    if (!chunks.length) return
+    if (replace) clearQueue()
+    const batchKey = {}
+    const hideTrailingPunctuation = chunks.length > 1
+    queue.push(...chunks.map(chunk => ({ ...chunk, batch: batchKey, hideTrailingPunctuation })))
+    if (!current) void advance()
   }
 
   async function advance() {
-    clearTimeout(advanceTimer)
+    const preview = queuedPreview
+    queuedPreview = null
     const chunk = queue.shift()
-    if (!chunk) { current = null; hideBubble(); return }
+    if (!chunk) { current = null; currentPlayback = null; hideBubble(); return }
     current = chunk
-    showBubble('', queue.length)
-    const parsed = parseCues(chunk.text)
-    const model = timelineFor(parsed.display)
-    const state = startReveal(model, parsed.cues)
+    const playback = currentPlayback = new AbortController()
+    const { signal } = playback
+    const continuing = preview?.chunk === chunk
+    const parsed = continuing ? preview.parsed : parseCues(chunk.text)
+    const model = continuing ? preview.model : timelineFor(parsed.display)
+    if (!continuing) showBubble('', queue.length)
+    const state = continuing ? preview.state : startReveal(model, parsed.cues, {
+      hideTrailingPunctuation: chunk.hideTrailingPunctuation,
+    })
+    const minMs = clamp(Number(cfg?.bubbleMinMs) || 1400, 400, 20000)
+    const leadSeconds = clamp(Number(cfg?.bubble?.speech?.leadSeconds) || 0, 0, 2)
+    const onProgress = (duration, elapsed) => {
+      if (signal.aborted || queuedPreview) return
+      const next = nextSpeechSegment(chunk, queue[0])
+      const readable = state.done && performance.now() - state.started >= Math.max(minMs, model.duration)
+      if (!next || !isBubbleLeadWindow(leadSeconds, duration, elapsed, readable)) return
+      const nextParsed = parseCues(next.text)
+      const nextModel = timelineFor(nextParsed.display)
+      if (!nextModel.plain) return
+      queuedPreview = {
+        chunk: next, parsed: nextParsed, model: nextModel,
+        state: startReveal(nextModel, nextParsed.cues, {
+          previewRemaining: queue.length - 1, deferCues: true,
+          hideTrailingPunctuation: next.hideTrailingPunctuation,
+        }),
+      }
+    }
     let speech = null
-    try { speech = await speakChunk(chunk) } catch (error) { report('warn', error) }
+    const next = nextSpeechSegment(chunk, queue[0])
+    try {
+      speech = await speakChunk(chunk, {
+        signal, next,
+        onStart: continuing ? state.beginCues : undefined,
+        onProgress: leadSeconds > 0 ? onProgress : undefined,
+      })
+    }
+    catch (error) { if (!signal.aborted) report('warn', error) }
+    if (signal.aborted) return
+    if (continuing) state.beginCues() // Also release cues when synthesis is turned off or fails.
     const seconds = Number(speech && speech.seconds) || 0
-    // Stay until the words and the recording have both finished; the minimum keeps a one-word line readable.
-    const target = Math.max(model.duration, seconds * 1000, clamp(Number(cfg?.bubbleMinMs) || 1400, 400, 20000))
+    // Even a preview never starts speaking before the current clip has ended.
+    const target = Math.max(model.duration, seconds * 1000, minMs)
     const elapsed = performance.now() - state.started
     if (target > elapsed) await new Promise(resolve => setTimeout(resolve, target - elapsed))
+    if (signal.aborted) return
     if (reveal === state && !state.done) {
       state.done = true
-      setBubbleText(model.plain)
+      setBubbleText(state.finalText)
     }
-    // A little air after a spoken line, so the bubble does not vanish on the last syllable.
-    if (seconds > 0) await new Promise(resolve => setTimeout(resolve, 350))
-    if (current === chunk) advance()
+    // A continuation can use the prepared clip as soon as this segment is finished.
+    // Keep the original tail pause between separate messages.
+    if (seconds > 0 && !next) await new Promise(resolve => setTimeout(resolve, 350))
+    if (!signal.aborted && current === chunk) void advance()
   }
 
   function clearQueue() {
-    clearTimeout(advanceTimer)
+    speechLookahead.cancel()
+    currentPlayback?.abort()
+    currentPlayback = null
+    queuedPreview = null
     queue = []
     current = null
     sendHost({ t: 'stop-speech' })
@@ -1694,7 +1843,9 @@
 
   els.bubble.addEventListener('click', () => {
     if (!current) return
-    // Skip: drop the current chunk; the running advance() notices and stops.
+    // Skip the playing segment, not its already visible preview.
+    currentPlayback?.abort()
+    currentPlayback = null
     sendHost({ t: 'stop-speech' })
     setTalking(false)
     current = null
@@ -1774,10 +1925,18 @@
 
   async function startListening() {
     if (talk.active || talk.busy || !press) return
+    if (preventsBubbleInterrupt() && talking) {
+      showVoiceBubble(t('micWaitForSpeech'), 3500)
+      return
+    }
     try {
       const stream = await openMicrophone({ autoGainControl: true })
       // The press may have ended while the permission dialog was up.
-      if (!press) { stream.getTracks().forEach(track => track.stop()); return }
+      if (!press || (preventsBubbleInterrupt() && talking)) {
+        stream.getTracks().forEach(track => track.stop())
+        if (press) showVoiceBubble(t('micWaitForSpeech'), 3500)
+        return
+      }
       const context = new (window.AudioContext || window.webkitAudioContext)()
       await context.resume()
       const source = context.createMediaStreamSource(stream)
@@ -1826,7 +1985,7 @@
   function playCue() {
     const cue = cueText()
     if (!cue) return
-    enqueue({ interrupt: true, chunks: [{ id: `cue-${++idCounter}`, text: cue }] })
+    enqueue({ interrupt: true, listeningCue: true, chunks: [{ id: `cue-${++idCounter}`, text: cue }] })
   }
 
   function flatten(chunks) {
@@ -1870,6 +2029,13 @@
     return new Blob([buffer], { type: 'audio/wav' })
   }
 
+  function showVoiceResult(text, result) {
+    const line = result?.submitted ? text
+      : result?.code === 'web-selection-unavailable' ? `${t('voiceTargetWebUnavailable')}：${text}`
+      : `${text}（${result?.reason || t('voiceNotSent')}）`
+    showVoiceBubble(line, 6000)
+  }
+
   async function stopListening() {
     if (!talk.active) return
     // Take `busy` first: the listening pose is held while either flag is set, so the lean must not
@@ -1896,7 +2062,7 @@
       if (!response.ok) throw new Error(result?.error || `HTTP ${response.status}`)
       if (!result?.text) { showVoiceBubble(t('voiceEmpty'), 2500); return }
       // The transcript belongs to the chest bubble only: not spoken, not queued as her speech.
-      showVoiceBubble(result.submitted ? result.text : `${result.text}（${result.reason || t('voiceNotSent')}）`, 6000)
+      showVoiceResult(result.text, result)
     } catch (error) {
       report('warn', `voice: ${error && error.message || error}`)
       showVoiceBubble(t('voiceFailed'), 3000)
@@ -1909,16 +2075,18 @@
   }
 
   // ---- experimental wake word --------------------------------------------
-  // With `voice.wakePhrase` set she keeps a cheap loop running: 2.6 s of audio goes to the Host
-  // recogniser (local SenseVoice), and only a phrase match starts a listening turn. Each cycle's
-  // audio is dropped right after it is transcribed; nothing is kept or uploaded.
-
-  const wake = { active: false, stream: null, context: null, source: null, node: null, chunks: [], timer: null, rate: 48000, busy: false, collectUntil: 0, parts: [] }
+  // The local recogniser checks each 2.6 s batch with a short lead-in from the preceding batch.
+  // After a hit, only fresh audio is recognised so the command is not submitted twice.
+  const wake = { active: false, starting: false, generation: 0, stream: null, context: null, source: null, node: null, chunks: [], tail: null, utterance: null, searchKey: '', timer: null, rate: 48000, busy: false, collectUntil: 0, parts: [] }
 
   function wakePhrase() { return String(cfg?.voice?.wakePhrase ?? '').trim() }
 
   /** The wake word is opt-in: with the switch off the microphone stays closed. */
   function wakeOn() { return cfg?.voice?.wakeEnabled === true }
+
+  function wakeStandalone() { return cfg?.voice?.wakeStandalone === true }
+
+  function wakeSearchKey() { return JSON.stringify([wakePhrase(), cfg?.voice?.wakePinyin === true, wakeStandalone()]) }
 
   /** How long a wake turn waits for a sentence worth sending before it closes (default 3 s). */
   function wakeIdle() {
@@ -1931,16 +2099,37 @@
   }
 
   async function startWake() {
-    if (!wakePhrase() || wake.active) return
+    if (!wakeOn() || !wakePhrase() || wake.active || wake.starting) return
+    wake.starting = true
+    let stream, context
     try {
-      const stream = await openMicrophone()
-      const context = new (window.AudioContext || window.webkitAudioContext)()
+      stream = await openMicrophone()
+      context = new (window.AudioContext || window.webkitAudioContext)()
       await context.resume()
+      if (!wakeOn() || !wakePhrase()) return
       const source = context.createMediaStreamSource(stream)
       const node = context.createScriptProcessor(4096, 1, 1)
       // Never record her own voice: the cue she answers with ("我在听，你说吧") would otherwise be
       // transcribed and end up in the sentence sent to the conversation.
-      node.onaudioprocess = event => { if (wake.active && !talking) wake.chunks.push(new Float32Array(event.inputBuffer.getChannelData(0))) }
+      node.onaudioprocess = event => {
+        if (!wake.active || wake.node !== node) return
+        if (talking || talk.active || talk.busy) {
+          wake.tail = null
+          wake.utterance?.reset()
+          if (talking && wake.collectUntil) wake.collectUntil = Date.now() + wakeIdle()
+          if (!wake.collectUntil) wake.chunks = []
+          return
+        }
+        const input = event.inputBuffer.getChannelData(0)
+        if (!wake.collectUntil && wakeStandalone()) {
+          // Keep tracking boundaries during recognition, but do not queue stale utterances.
+          wake.utterance.push(input, samples => {
+            if (!wake.busy) void wakeCycle(samples)
+          })
+          return
+        }
+        wake.chunks.push(new Float32Array(input))
+      }
       source.connect(node)
       node.connect(context.destination)
       wake.active = true
@@ -1949,16 +2138,28 @@
       wake.source = source
       wake.node = node
       wake.rate = context.sampleRate || 48000
+      wake.utterance = createWakeUtterance(wake.rate)
       wake.chunks = []
-      wake.timer = setInterval(() => { void wakeCycle() }, 2600)
+      wake.tail = null
+      wake.timer = setInterval(() => { void wakeCycle() }, WAKE_WINDOW_MS)
     } catch (error) {
       report('warn', `wake word: ${error && error.message || error}`)
+    } finally {
+      wake.starting = false
+      if (!wake.active) {
+        stream?.getTracks().forEach(track => track.stop())
+        context?.close().catch(() => {})
+      }
     }
   }
 
   function stopWake() {
     if (!wake.active) return
     wake.active = false
+    wake.generation += 1
+    wake.busy = false
+    wake.tail = null
+    wake.utterance = null
     clearInterval(wake.timer)
     wake.timer = null
     try { wake.node?.disconnect(); wake.source?.disconnect() } catch { /* already gone */ }
@@ -1974,51 +2175,72 @@
 
   function syncWake() {
     const wanted = wakeOn() && wakePhrase()
+    const searchKey = wakeSearchKey()
+    if (searchKey !== wake.searchKey) {
+      wake.searchKey = searchKey
+      wake.generation += 1
+      wake.busy = false
+      wake.tail = null
+      wake.chunks = []
+      wake.utterance?.reset()
+    }
     if (wanted && !wake.active) void startWake()
     else if (!wanted && wake.active) stopWake()
   }
 
-  async function wakeCycle() {
-    const phrase = wakePhrase()
-    if (!wakeOn() || !phrase || !wake.active || wake.busy || talk.active || talk.busy) return
-    // Her cue is spoken into an open microphone that we mute while she talks, so the countdown must
-    // not run during it: otherwise a long cue would eat the whole wait.
-    if (wake.collectUntil && talking) wake.collectUntil = Date.now() + wakeIdle()
-    const chunks = wake.chunks
+  async function wakeCycle(utterance) {
+    if (!wakeOn() || !wakePhrase() || !wake.active || wake.busy || talk.active || talk.busy) return
+    const searching = !wake.collectUntil
+    const standalone = searching && wakeStandalone()
+    if (standalone && !utterance) return
+    // Don't let her own spoken cue consume the response window.
+    if (talking) {
+      if (wake.collectUntil) wake.collectUntil = Date.now() + wakeIdle()
+      return
+    }
+    const generation = wake.generation
+    const fresh = standalone ? utterance : flatten(wake.chunks)
     wake.chunks = []
-    const samples = flatten(chunks)
-    if (samples.length < wake.rate * 0.8) return
+    const { samples, tail } = wakeWindow(fresh, wake.tail, wake.rate, searching && !standalone)
+    wake.tail = tail
     wake.busy = true
     try {
+      if (!standalone && fresh.length < wake.rate * 0.8) return
       const response = await fetch('api/wake', {
         method: 'POST', body: encodeWav(resample(samples, wake.rate, 16000), 16000), credentials: 'same-origin',
         headers: { 'content-type': 'application/octet-stream' }, signal: AbortSignal.timeout(30000),
       })
-      const result = await response.json().catch(() => null)
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      const result = await response.json()
+      if (generation !== wake.generation || (standalone && (talking || talk.active || talk.busy))) return
       const text = String(result?.text ?? '').trim()
       if (!text) return
-      const stripped = text.split(phrase).join('').trim()
-      if (!wake.collectUntil) {
-        if (!text.includes(phrase)) return
-        // Heard her name: answer out loud, the same way a held press does, then start a countdown that
-        // only a sentence worth sending can restart.
-        wake.parts = useful(stripped) ? [stripped] : []
+      if (searching) {
+        const match = result?.match
+        if (!match || (standalone && match.standalone !== true)) return
+        // Only the non-standalone mode can carry a command from the wake window into the turn.
+        wake.tail = null
+        wake.utterance?.reset()
+        if (standalone) wake.chunks = []
+        wake.parts = !standalone && useful(match.after) ? [match.after] : []
         wake.collectUntil = Date.now() + wakeIdle()
         setListening(true)
         showVoiceBubble(t('listening'))
         playCue()
         return
       }
-      if (useful(stripped)) {
-        wake.parts.push(stripped)
+      const command = wakeStandalone() ? text : (result?.match?.stripped ?? text)
+      if (useful(command)) {
+        wake.parts.push(command)
         wake.collectUntil = Date.now() + wakeIdle()
       }
     } catch (error) {
       report('warn', `wake cycle: ${error && error.message || error}`)
     } finally {
-      wake.busy = false
-      if (wake.collectUntil && Date.now() >= wake.collectUntil) {
+      if (generation === wake.generation) wake.busy = false
+      if (generation === wake.generation && wake.collectUntil && Date.now() >= wake.collectUntil) {
         wake.collectUntil = 0
+        wake.utterance?.reset()
         setListening(false)
         // The wake-word turn is over too: drop the lean and go back to the idle animation.
         releaseListeningPose()
@@ -2039,7 +2261,7 @@
         body: JSON.stringify({ text }),
       })
       const result = await response.json().catch(() => null)
-      showVoiceBubble(result?.submitted ? text : `${text}（${result?.reason || t('voiceNotSent')}）`, 6000)
+      showVoiceResult(text, result)
     } catch (error) {
       report('warn', `wake submit: ${error && error.message || error}`)
     }
@@ -2195,15 +2417,45 @@
     syncLayout()
   }
 
+  let restartPending = false
+  async function restartPet() {
+    if (restartPending) return
+    restartPending = true
+    showVoiceBubble(t('restartStarting'))
+    try {
+      await api('restart', {})
+      setTimeout(() => {
+        restartPending = false
+        showVoiceBubble('', 0)
+      }, 5000)
+    } catch (error) {
+      restartPending = false
+      showVoiceBubble(t('restartFailed', { e: error.message }), 6000)
+    }
+  }
+
   function openMenu(x, y) {
     report('info', 'Pet context menu opened')
     const items = [
       { key: 'saySomething', run: () => { togglePanel(true); const input = els.panel.querySelector('[data-role="say"]'); if (input) input.focus() } },
       { key: 'settings', run: () => togglePanel(true) },
       { key: 'hide', run: () => { sendHost({ t: 'hide' }); api('hidden', {}).catch(() => {}) } },
+      { key: 'restart', run: () => void restartPet() },
       { key: 'quit', run: () => api('quit', {}).catch(() => {}) },
     ]
-    els.menu.textContent = ''
+    const heading = el('span', { class: 'menu-voice-heading', text: t('menuVoiceTarget') })
+    const target = el('span', { class: 'menu-voice-target', text: t('menuVoiceLoading') })
+    const summary = el('div', { id: 'menu-voice-summary', class: 'menu-voice-summary', role: 'status' }, [heading, target])
+    els.menu.replaceChildren(summary)
+    els.menu.setAttribute('aria-describedby', summary.id)
+    const showDestination = result => {
+      if (!summary.isConnected || els.menu.classList.contains('hidden')) return
+      const fallback = { unavailable: 'menuVoiceUnavailable', disabled: 'menuVoiceDisabled' }
+      heading.textContent = t(result?.wakeOnly ? 'menuVoiceWakeTarget' : 'menuVoiceTarget')
+      target.textContent = result?.label || t(fallback[result?.status] || 'menuVoiceUnknown')
+      target.title = target.textContent
+    }
+    api('voice-destination', {}).then(showDestination, () => showDestination(null))
     for (const item of items) {
       const button = document.createElement('button')
       button.type = 'button'
@@ -2236,6 +2488,7 @@
   // ---- settings panel -----------------------------------------------------
 
   function togglePanel(open) {
+    if (!open) micMeter?.stop()
     if (bridge) {
       closeMenu()
       sendHost({ t: open ? 'open-settings' : 'close-settings' })
@@ -2257,12 +2510,14 @@
     syncLayout()
   }
 
-  async function save(patch) {
+  async function save(patch, onError) {
     try {
       const next = await api('settings', { patch })
       applyState(next)
     } catch (error) {
-      panelNote = { kind: 'err', text: t('saveFailed', { e: error.message }) }
+      const message = t('saveFailed', { e: error.message })
+      if (onError) onError(message)
+      else panelNote = { kind: 'err', text: message }
       if (panelOpen) renderPanel()
     }
   }
@@ -2308,8 +2563,20 @@
     return node
   }
 
-  function row(label, control) {
-    return el('div', { class: 'row' }, [el('label', { text: label }), control])
+  function describeSetting(label, input, description) {
+    input.id ||= `setting-${++idCounter}`
+    label.htmlFor = input.id
+    label.replaceChildren(el('span', { class: 'setting-help', text: label.textContent, title: description }))
+    const hint = el('span', { id: `${input.id}-hint`, text: description, hidden: true })
+    input.setAttribute('aria-describedby', hint.id)
+    return hint
+  }
+
+  function row(label, control, description) {
+    const name = el('label', { text: label })
+    if (!description) return el('div', { class: 'row' }, [name, control])
+    const input = control.matches('input, select') ? control : control.querySelector('input, select')
+    return el('div', { class: 'row' }, [name, control, describeSetting(name, input, description)])
   }
 
   /**
@@ -2422,6 +2689,8 @@
   // The panel is split into tabs: ten headings down one scroll column made every setting hard to
   // find. `panelTab` survives a re-render, so saving a value does not jump back to the first tab.
   let panelTab = 'look'
+  let micMeter
+  window.addEventListener('pagehide', () => micMeter?.stop())
   const tabTitles = { look: 'tabLook', bubble: 'tabBubble', sound: 'tabSound', model: 'tabModel', voice: 'tabVoice', api: 'tabApi' }
 
   function renderPanel() {
@@ -2429,6 +2698,7 @@
     // A slider is held right now: the DOM it lives in must not be replaced underneath the pointer,
     // and the value on its way back from the host would restart the drag.
     if (heldRanges.size > 0) return
+    micMeter?.stop()
     const body = el('div', { id: 'panel-body' })
     const header = el('header', {}, [
       el('span', { text: t('title') }),
@@ -2474,11 +2744,52 @@
     const speechPlace = bubble.speech || {}
     const voicePlace = bubble.voice || {}
     section('bubble', t('sBubbleOut'))
-    push(row(t('bubbleAnchor'), range(speechPlace.anchor ?? 0, -0.5, 1.5, 0.01, value => save({ bubble: { speech: { anchor: value } } }))))
+    const preventInterrupt = checkbox(speechPlace.preventInterrupt === true, value => {
+      bubbleProtectionError = ''
+      void save({ bubble: { speech: { preventInterrupt: value } } }, message => { bubbleProtectionError = message })
+    })
+    preventInterrupt.checked = speechPlace.preventInterrupt === true
+    push(row(t('preventBubbleInterrupt'), preventInterrupt, t('preventBubbleInterruptNote')))
+    if (bubbleProtectionError) push(el('div', { class: 'note err', role: 'alert', text: bubbleProtectionError }))
+    const leadAvailable = Number.isFinite(speechPlace.leadSeconds)
+    const leadPending = bubbleLeadSave.pending
+    const leadSlider = range(leadPending ?? (leadAvailable ? speechPlace.leadSeconds : 0), 0, 2, 0.1, async value => {
+      if (!Number.isFinite(cfg?.bubble?.speech?.leadSeconds) || bubbleLeadSave.pending !== null) return
+      const refocus = document.activeElement?.dataset.leadSlider === 'true'
+      bubbleLeadSave.pending = value
+      bubbleLeadSave.error = ''
+      // Release the drag's render guard before repainting the disabled state.
+      queueMicrotask(renderPanel)
+      try {
+        const next = await api('settings', { patch: { bubble: { speech: { leadSeconds: value } } } })
+        bubbleLeadSave.pending = null
+        const confirmed = next?.config?.bubble?.speech?.leadSeconds
+        if (!Number.isFinite(confirmed)) bubbleLeadSave.error = 'bubbleLeadNeedsReload'
+        else if (Math.abs(confirmed - value) > 1e-9) bubbleLeadSave.error = 'bubbleLeadNotSaved'
+        if (next?.config) applyState(next)
+      } catch {
+        bubbleLeadSave.pending = null
+        bubbleLeadSave.error = 'bubbleLeadNotSaved'
+      } finally {
+        if (panelOpen && panelTab === 'bubble') {
+          renderPanel()
+          if (refocus && document.activeElement === document.body) els.panel.querySelector('[data-lead-slider]')?.focus({ preventScroll: true })
+        }
+      }
+    })
+    const leadInput = leadSlider.querySelector('input')
+    leadInput.dataset.leadSlider = 'true'
+    leadInput.disabled = !leadAvailable || leadPending !== null
+    if (!leadAvailable && leadPending === null) leadSlider.querySelector('output').textContent = '—'
+    push(row(t('bubbleLeadSeconds'), leadSlider, leadAvailable ? t('bubbleLeadNote') : t('bubbleLeadNeedsReload')))
+    if (leadPending === null && leadAvailable && bubbleLeadSave.error) {
+      push(el('div', { class: 'note err', role: 'alert', text: t(bubbleLeadSave.error) }))
+    }
+    push(row(t('bubbleAnchor'), range(speechPlace.anchor ?? 0, -0.5, 1.5, 0.01, value => save({ bubble: { speech: { anchor: value } } })), t('bubbleAnchorNote')))
     push(row(t('bubbleOffsetX'), range(speechPlace.offsetX ?? 0, -400, 400, 1, value => save({ bubble: { speech: { offsetX: value } } }))))
     push(row(t('bubbleOffsetY'), range(speechPlace.offsetY ?? 0, -400, 400, 1, value => save({ bubble: { speech: { offsetY: value } } }))))
     section('bubble', t('sBubbleIn'))
-    push(row(t('bubbleAnchor'), range(voicePlace.anchor ?? 0.55, -0.5, 1.5, 0.01, value => save({ bubble: { voice: { anchor: value } } }))))
+    push(row(t('bubbleAnchor'), range(voicePlace.anchor ?? 0.55, -0.5, 1.5, 0.01, value => save({ bubble: { voice: { anchor: value } } })), t('bubbleAnchorNote')))
     push(row(t('bubbleOffsetX'), range(voicePlace.offsetX ?? 0, -400, 400, 1, value => save({ bubble: { voice: { offsetX: value } } }))))
     push(row(t('bubbleOffsetY'), range(voicePlace.offsetY ?? 0, -400, 400, 1, value => save({ bubble: { voice: { offsetY: value } } }))))
     push(row(t('bubbleVoiceMaxChars'), el('input', { type: 'number', min: 20, max: 2000, value: voicePlace.maxChars ?? 100, onchange: event => save({ bubble: { voice: { maxChars: Number(event.target.value) } } }) })))
@@ -2527,7 +2838,7 @@
         value => save({ tts: { voice: value } }),
       )))
       push(row(t('ttsModel'), textField(tts.model || 'speech-2.8-turbo', value => save({ tts: { model: value } }))))
-      push(row(t('ttsGroupId'), textField(tts.groupId, value => save({ tts: { groupId: value } })), 'GroupId（可留空）'))
+      push(row(t('ttsGroupId'), textField(tts.groupId, value => save({ tts: { groupId: value } })), t('ttsGroupIdNote')))
       // MiniMax voices that support it take a tone per request; `pet_say` can override it per line.
       push(row(t('ttsEmotion'), select([
         { value: '', label: t('ttsEmotionDefault') },
@@ -2552,11 +2863,18 @@
       const tryButton = el('button', { type: 'button', text: busy ? t('ttsTrying') : t('ttsTry'), onclick: async () => {
         busy = true; renderPanel()
         const sample = cfg.language === 'en' ? 'Hello, I am Fish with U.' : '你好，我是鱼你一起。'
-        try { await speakChunk({ text: sample }) } catch (error) { panelNote = { kind: 'err', text: t('ttsFailed', { e: error.message }) } }
+        ttsTestNote = ''
+        try {
+          if (preventsBubbleInterrupt()) {
+            await api('say', { text: sample })
+            ttsTestNote = t('ttsQueued')
+          } else await speakChunk({ text: sample })
+        } catch (error) { ttsTestNote = t('ttsFailed', { e: error.message }) }
         busy = false; renderPanel()
       } })
       tryButton.disabled = busy || tts.mode === 'azure'
       push(el('div', { class: 'btns' }, [tryButton]))
+      if (ttsTestNote) push(el('div', { class: 'note', role: 'status', text: ttsTestNote }))
     }
 
     // Live2D
@@ -2608,7 +2926,7 @@
     push(row(t('live2dOffsetY'), range(l2d.offsetY ?? 0, -0.5, 0.5, 0.02, value => save({ live2d: { offsetY: value } }))))
     const maskBox = checkbox(l2d.touchMask !== false, value => save({ live2d: { touchMask: value } }))
     maskBox.checked = l2d.touchMask !== false
-    push(row(t('touchMask'), maskBox))
+    push(row(t('touchMask'), maskBox, t('touchMaskNote')))
 
     // Physics
     const physics = cfg.physics || {}
@@ -2628,35 +2946,43 @@
     const holdBox = checkbox(voice.enabled !== false, value => save({ voice: { enabled: value } }))
     holdBox.checked = voice.enabled !== false
     push(row(t('voiceEnabled'), holdBox))
-    // Which conversation a transcript goes to. Without a choice the newest open one wins, which is a
-    // guess: the list is creation order, not what the user has in front of them.
-    const targetSelect = el('select', { onchange: event => save({ voice: { target: event.target.value } }) })
-    const targetOption = (value, label, selected) => {
-      const node = el('option', { value, text: label })
-      if (selected) node.selected = true
-      return node
+    const chosenTarget = voice.target || ''
+    const webSelectionTarget = '@web-selected'
+    const targetId = `setting-${++idCounter}`
+    const targetSelect = el('select', {
+      id: targetId, 'aria-describedby': `${targetId}-hint`,
+      onchange: event => save({ voice: { target: event.target.value } }),
+    })
+    const targetOption = (value, label) => el('option', { value, text: label })
+    const showTargets = (sessions = [], loaded = false) => {
+      const options = [targetOption('', t('voiceTargetAuto')), targetOption(webSelectionTarget, t('voiceTargetWeb'))]
+      for (const session of sessions) {
+        const name = session.label || session.id
+        options.push(targetOption(session.id, session.active ? `● ${name}` : name))
+      }
+      // Preserve a saved fixed target if its label is not available or the session has closed.
+      if (chosenTarget && !options.some(option => option.value === chosenTarget)) {
+        options.push(targetOption(chosenTarget, loaded ? t('voiceTargetMissing') : chosenTarget))
+      }
+      targetSelect.replaceChildren(...options)
+      targetSelect.value = chosenTarget
     }
-    targetSelect.appendChild(targetOption('', t('voiceTargetAuto'), !voice.target))
-    if (voice.target) targetSelect.appendChild(targetOption(voice.target, t('voiceTargetMissing'), true))
+    showTargets()
     targetSelect.disabled = true
-    push(row(t('voiceTarget'), targetSelect))
+    push(el('div', { class: 'row' }, [el('label', { for: targetId, text: t('voiceTarget') }), targetSelect]))
+    push(el('p', { id: `${targetId}-hint`, class: 'note', text: t('voiceTargetNote') }))
     api('sessions', {}).then(result => {
       if (!panelOpen || !targetSelect.isConnected) return
-      const chosen = voice.target || ''
-      const options = [targetOption('', t('voiceTargetAuto'), !chosen)]
-      for (const session of Array.isArray(result?.sessions) ? result.sessions : []) {
-        const name = session.label || session.id
-        options.push(targetOption(session.id, session.active ? `● ${name}` : name, session.id === chosen))
-      }
-      // A saved target that is no longer open stays visible instead of silently switching to auto.
-      if (chosen && !options.some(option => option.value === chosen)) options.push(targetOption(chosen, t('voiceTargetMissing'), true))
-      targetSelect.replaceChildren(...options)
+      if (Array.isArray(result?.sessions)) showTargets(result.sessions, true)
       targetSelect.disabled = false
     }).catch(() => { targetSelect.disabled = false })
-    push(el('div', { class: 'note', text: t('voiceTargetNote') }))
     // Which microphone is recorded. Empty means whatever Windows calls default, which on some
     // machines is a loopback device and records the game instead of the player.
-    const deviceSelect = el('select', { onchange: event => save({ voice: { deviceId: event.target.value } }) })
+    const deviceSelect = el('select', { onchange: event => {
+      micMeter.stop()
+      levelButton.disabled = true
+      void save({ voice: { deviceId: event.target.value } }).finally(() => { levelButton.disabled = false })
+    } })
     const deviceOption = (value, label, selected) => {
       const node = el('option', { value, text: label })
       if (selected) node.selected = true
@@ -2666,10 +2992,38 @@
     deviceSelect.appendChild(deviceOption('', t('voiceDeviceAuto'), !chosenDevice))
     if (chosenDevice) deviceSelect.appendChild(deviceOption(chosenDevice, t('voiceDeviceMissing'), true))
     deviceSelect.disabled = true
-    push(row(t('voiceDevice'), deviceSelect))
-    const deviceNote = el('div', { class: 'note', text: t('voiceDeviceNote') })
-    push(deviceNote)
-    audioInputs().then(devices => {
+    push(row(t('voiceDevice'), deviceSelect, t('voiceDeviceNote')))
+    const deviceStatus = el('div', { class: 'note', text: t('voiceDeviceHidden'), hidden: true })
+    push(deviceStatus)
+    const levelId = `setting-${++idCounter}`
+    const levelBar = el('meter', { id: levelId, min: 0, max: 1, value: 0 })
+    const levelStatus = el('div', { role: 'status', class: 'mic-level-status', text: t('micIdle') })
+    const levelButton = el('button', { type: 'button', text: t('micTest'), disabled: true })
+    let lastMeterStatus = 'idle'
+    micMeter = createMicMeter({
+      open: () => navigator.mediaDevices.getUserMedia(audioConstraints({ autoGainControl: true })),
+      createContext: () => new (window.AudioContext || window.webkitAudioContext)(),
+      requestFrame: fn => requestAnimationFrame(fn), cancelFrame: id => cancelAnimationFrame(id),
+      update(status, value) {
+        levelBar.value = value
+        if (status === lastMeterStatus) return
+        lastMeterStatus = status
+        levelButton.textContent = t(status === 'starting' || status === 'running' ? 'micStop' : 'micTest')
+        levelStatus.textContent = t({ idle: 'micIdle', starting: 'micStarting', running: 'micRunning', error: 'micError' }[status])
+        if (status === 'running') void refreshDevices()
+      },
+    })
+    const panelMeter = micMeter
+    levelButton.addEventListener('click', () => {
+      if (panelMeter.active) panelMeter.stop()
+      else void panelMeter.start()
+    })
+    push(el('div', { class: 'mic-level' }, [
+      el('label', { for: levelId, text: t('micLevel') }), levelBar,
+      el('div', { class: 'btns' }, [levelButton]), levelStatus,
+    ]))
+    async function refreshDevices() {
+      const devices = await audioInputs()
       if (!panelOpen || !deviceSelect.isConnected) return
       const options = [deviceOption('', t('voiceDeviceAuto'), !chosenDevice)]
       devices.forEach((device, index) => {
@@ -2679,9 +3033,11 @@
       if (chosenDevice && !options.some(option => option.value === chosenDevice)) options.push(deviceOption(chosenDevice, t('voiceDeviceMissing'), true))
       deviceSelect.replaceChildren(...options)
       deviceSelect.disabled = false
+      levelButton.disabled = false
       // Chromium hides device labels until the origin has been allowed to use the microphone once.
-      if (devices.length && devices.every(device => !device.label)) deviceNote.textContent = t('voiceDeviceHidden')
-    }).catch(() => { deviceSelect.disabled = false })
+      deviceStatus.hidden = !(devices.length && devices.every(device => !device.label))
+    }
+    void refreshDevices()
     // Where a transcript comes from: the Host's own speech service, or your own endpoint.
     const asrSelect = el('select', { onchange: event => save({ voice: { asrMode: event.target.value } }) })
     for (const [value, label] of [['dsh', t('asrDsh')], ['http', t('asrHttp')]]) {
@@ -2691,7 +3047,10 @@
     }
     push(row(t('asrMode'), asrSelect))
     if (voice.asrMode === 'http') {
-      push(el('div', { class: 'field' }, [el('label', { text: t('asrUrl') }), textField(voice.asrUrl, value => save({ voice: { asrUrl: value } }), 'https://host/v1/audio/transcriptions')]))
+      const asrUrlName = el('label', { text: t('asrUrl') })
+      const asrUrlInput = textField(voice.asrUrl, value => save({ voice: { asrUrl: value } }), 'https://host/v1/audio/transcriptions')
+      const asrUrlHelp = describeSetting(asrUrlName, asrUrlInput, t('asrNote'))
+      push(el('div', { class: 'field' }, [asrUrlName, asrUrlInput, asrUrlHelp]))
       push(row(t('asrModel'), textField(voice.asrModel, value => save({ voice: { asrModel: value } }), t('asrModelHint'))))
       push(row(t('asrKeyEnv'), textField(voice.asrApiKeyEnv, value => save({ voice: { asrApiKeyEnv: value } }), 'OPENAI_API_KEY')))
       // The key itself never goes into settings.json: it is saved in the DSH credential store, and an
@@ -2720,14 +3079,19 @@
       ]))
       push(asrKeyStatus)
       void callAsr({ action: 'status' })
-      push(el('div', { class: 'note', text: t('asrNote') }))
     }
     const wakeBox = checkbox(voice.wakeEnabled === true, value => save({ voice: { wakeEnabled: value } }))
     wakeBox.checked = voice.wakeEnabled === true
     push(row(t('voiceWakeEnabled'), wakeBox))
-    push(row(t('voiceWake'), textField(voice.wakePhrase || '', value => save({ voice: { wakePhrase: value } }), '大肥鱼')))
+    push(row(t('voiceWake'), textField(voice.wakePhrase || '', value => save({ voice: { wakePhrase: value } }), '大肥鱼'), t('voiceWakeNote')))
+    const pinyinBox = checkbox(voice.wakePinyin === true, value => save({ voice: { wakePinyin: value } }))
+    pinyinBox.checked = voice.wakePinyin === true
+    push(row(t('voiceWakePinyin'), pinyinBox, t('voiceWakePinyinNote')))
+    const standaloneBox = checkbox(voice.wakeStandalone === true, value => save({ voice: { wakeStandalone: value } }))
+    standaloneBox.checked = voice.wakeStandalone === true
+    push(row(t('voiceWakeStandalone'), standaloneBox, t('voiceWakeStandaloneNote')))
     // Only the wake word uses this wait: a held press ends when the finger lifts.
-    push(row(t('voiceWakeIdle'), range(voice.wakeIdleMs ?? 3000, 1000, 15000, 250, value => save({ voice: { wakeIdleMs: value } }))))
+    push(row(t('voiceWakeIdle'), range(voice.wakeIdleMs ?? 3000, 1000, 15000, 250, value => save({ voice: { wakeIdleMs: value } })), t('voiceWakeIdleNote')))
     push(row(t('voiceCue'), textField(voice.cue ?? '我在听，你说吧', value => save({ voice: { cue: value } }), '我在听，你说吧')))
     // What the last transcript actually did. The two delivery paths behave differently in the chat
     // window, so this line is the quickest way to tell which one ran.
@@ -2760,6 +3124,7 @@
       tabs.appendChild(button)
     }
     function selectTab(key) {
+      if (key !== 'voice' && panelMeter.active) panelMeter.stop()
       panelTab = key
       for (const [name, panel] of panels) panel.hidden = name !== key
       for (const button of tabs.children) button.setAttribute('aria-selected', String(button.dataset.tab === key))

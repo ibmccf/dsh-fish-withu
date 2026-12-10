@@ -488,6 +488,17 @@ namespace DshDesktopPet
                 view.CoreWebView2.NewWindowRequested += delegate(object sender, CoreWebView2NewWindowRequestedEventArgs args) { args.Handled = true; };
                 string address = _options.Url + "&view=settings";
                 view.CoreWebView2.NavigationStarting += delegate(object sender, CoreWebView2NavigationStartingEventArgs args) { args.Cancel = args.Uri != address; };
+                view.CoreWebView2.PermissionRequested += delegate(object sender, CoreWebView2PermissionRequestedEventArgs request)
+                {
+                    Uri source;
+                    if (_settingsWeb == view && request.IsUserInitiated && request.PermissionKind == CoreWebView2PermissionKind.Microphone
+                        && Uri.TryCreate(request.Uri, UriKind.Absolute, out source)
+                        && source.GetLeftPart(UriPartial.Authority) == new Uri(address).GetLeftPart(UriPartial.Authority))
+                    {
+                        request.State = CoreWebView2PermissionState.Allow;
+                        request.Handled = true;
+                    }
+                };
                 view.CoreWebView2.WebMessageReceived += delegate(object sender, CoreWebView2WebMessageReceivedEventArgs args) {
                     if (args.Source != address) return;
                     var message = Parse(args.TryGetWebMessageAsString());

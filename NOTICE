@@ -12,6 +12,7 @@ Live2D 内容，以及调研时参考过思路、但没有复制代码或素材�
 | Microsoft.Web.WebView2 SDK（.NET 程序集与加载器） | 1.0.4370.26 | BSD-style Microsoft 许可 | `helper/Microsoft.Web.WebView2.Core.dll`、`helper/Microsoft.Web.WebView2.Wpf.dll`、`helper/WebView2Loader.dll`、`helper/LICENSE-WebView2.txt`、`helper/NOTICE-WebView2.txt` |
 | [pixi.js](https://github.com/pixijs/pixijs) | 6.5.10 | MIT | `assets/vendor/pixi.min.js`、`assets/vendor/LICENSE-pixi.js.txt` |
 | [pixi-live2d-display](https://github.com/guansss/pixi-live2d-display) | 0.4.0（Cubism 4 构建；本项目使用自定义构建） | MIT，Copyright (c) 2020 Guan | `assets/vendor/pixi-live2d-display.js`、`assets/vendor/LICENSE-pixi-live2d-display.txt` |
+| [pinyin-pro](https://github.com/zh-lx/pinyin-pro) | 3.27.0 | MIT，Copyright (c) 2022-present zh-lx | `lib/vendor/pinyin-pro.cjs`、`lib/vendor/LICENSE-pinyin-pro.txt` |
 
 WebView2 Runtime 本身由 Windows 或用户安装，不属于本包。
 
@@ -56,7 +57,7 @@ DSH 的事件名、MCP 协议、HTTP 形状是公开接口，不属于上述项�
 英文摘要 / English summary:
 
 > This project is MIT-licensed (see LICENSE). It bundles the MIT-licensed `pixi.js` and
-> `pixi-live2d-display` renderer and Microsoft's redistributable WebView2 SDK. It does **not**
+> `pixi-live2d-display` renderer, the MIT-licensed `pinyin-pro`, and Microsoft's redistributable WebView2 SDK. It does **not**
 > bundle the Live2D Cubism SDK/Core, any Live2D model, or the "大肥鱼" character assets. The
 > PolyForm-Noncommercial projects listed above were read for engineering inspiration only; no
 > source code, dialogue, audio, models, or artwork from them is copied into this repository.

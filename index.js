@@ -15,9 +15,16 @@ import { createPetServer } from './lib/server.js'
 import { plainText, splitText, stripCues, stripMarkers } from './lib/text.js'
 import { manageAsrCredential, readAsrKey } from './lib/asr-credentials.js'
 import { manageTtsCredential, readTtsKey } from './lib/tts-credentials.js'
+import { matchWakeWord } from './lib/wake-word.js'
+import { createRestartRequest } from './lib/restart.js'
+import { createWebSelection, FOLLOW_WEB_SELECTION, legacyVoiceDestination, registerSelectionReports, submitToWebSelection, webVoiceDestination } from './lib/voice-routing.js'
 
 export const name = 'fish-withu'
 export { Config }
+
+// Cordis reuses the fiber on an in-place restart; keep the last UI selection without persisting it to disk.
+const selectionsByFiber = new WeakMap()
+const showAfterRestart = new WeakSet()
 
 export function apply(ctx, config) {
   const packageDir = path.dirname(fileURLToPath(import.meta.url))
@@ -60,6 +67,16 @@ export function apply(ctx, config) {
     } catch { /* fall through to the console */ }
     if (level === 'error' || level === 'warn') console[level](`[fish-withu] ${message}`)
   }
+
+  const fiber = ctx.fiber
+  const restartRequest = createRestartRequest({
+    restart: typeof fiber?.restart === 'function' ? async () => {
+      showAfterRestart.add(fiber)
+      try { await fiber.restart() }
+      finally { showAfterRestart.delete(fiber) }
+    } : null,
+    onError: error => log('error', `could not restart the pet plugin: ${error?.message || error}`),
+  })
 
   const state = () => ({
     config: runtime.snapshot,
@@ -141,6 +158,7 @@ export function apply(ctx, config) {
       try {
         runtime.error = ''
         await settingsWrite.catch(() => {})
+        await helperClosing
         await mkdir(dataDir, { recursive: true })
         if (!runtime.server) runtime.server = await createPetServer({ assetsDir, token, handlers, log })
         if (!runtime.executable) runtime.executable = await ensureHelper(packageDir, dataDir)
@@ -218,6 +236,7 @@ export function apply(ctx, config) {
     }
   }
 
+  let helperClosing
   const onHelperExit = (code, signal) => {
     runtime.helper = null
     runtime.ready = false
@@ -229,7 +248,7 @@ export function apply(ctx, config) {
     const helper = runtime.helper
     runtime.helper = null
     runtime.ready = false
-    helper?.stop()
+    if (helper) helperClosing = helper.stop()
     broadcastState()
   }
 
@@ -285,9 +304,12 @@ export function apply(ctx, config) {
 
   // ---- HTTP API used by the pet page --------------------------------------
 
-  const httpVoice = async body => {
+  const speechRequestSignal = signal => signal
+    ? AbortSignal.any([signal, AbortSignal.timeout(30000)])
+    : AbortSignal.timeout(30000)
+  const httpVoice = async (body, signal) => {
     const tts = runtime.snapshot.tts
-    if (tts.mode === 'minimax') return minimaxSpeech(body.text, body.emotion)
+    if (tts.mode === 'minimax') return minimaxSpeech(body.text, body.emotion, signal)
     if (tts.mode === 'azure') throw new Error('Azure Speech synthesis is not wired up yet')
     if (tts.mode !== 'http' || !tts.url) throw new Error('HTTP voice is not configured')
     let url
@@ -306,7 +328,7 @@ export function apply(ctx, config) {
         speed: Number(tts.rate) || 1,
         response_format: 'mp3',
       }),
-      signal: AbortSignal.timeout(30000),
+      signal: speechRequestSignal(signal),
     })
     if (!response.ok) throw new Error(`The voice endpoint returned HTTP ${response.status}`)
     return { __binary: Buffer.from(await response.arrayBuffer()), contentType: response.headers.get('content-type') ?? 'audio/mpeg' }
@@ -350,7 +372,7 @@ export function apply(ctx, config) {
    * One MiniMax speech request. `emotion` is a per-line override (from `pet_say`); without it the
    * configured `tts.emotion` applies, and empty means the voice's own default tone.
    */
-  async function minimaxSpeech(text, emotion) {
+  async function minimaxSpeech(text, emotion, signal) {
     const tts = runtime.snapshot.tts
     const key = await providerKey('minimax')
     const voice = tts.voice || 'female-shaonv'
@@ -373,7 +395,7 @@ export function apply(ctx, config) {
         voice_setting: voiceSetting,
         audio_setting: { sample_rate: 32000, bitrate: 128000, format: 'mp3', channel: 1 },
       }),
-      signal: AbortSignal.timeout(30000),
+      signal: speechRequestSignal(signal),
     })
     const payload = await response.json().catch(() => null)
     if (!response.ok) throw new Error(`MiniMax returned HTTP ${response.status}`)
@@ -422,12 +444,18 @@ export function apply(ctx, config) {
   }
 
   /** Human label for one conversation: workspace folder plus its title (or the head of its id). */
-  function conversationLabel(agent, meta) {
-    const head = String(agent.id ?? '').slice(0, 8)
-    let title = ''
-    try { title = titleText(ctx.get('sessionTitle')?.get?.(ctx.get('sessions')?.get?.(agent.id))) } catch { title = '' }
+  function conversationLabel(id, meta, observedTitle, titleFirst = false) {
+    const head = String(id ?? '').slice(0, 8)
+    let title = titleText(observedTitle)
+    if (!title) {
+      try {
+        const session = ctx.get('sessions')?.get?.(id)
+        if (session) title = titleText(ctx.get('sessionTitle')?.get?.(session))
+      } catch { /* Use the workspace or id when no title is available. */ }
+    }
     const cwd = String(meta?.cwd ?? '').replace(/[\\/]+$/, '')
     const workspace = cwd.split(/[\\/]/).pop() || ''
+    if (titleFirst) return title ? (workspace ? `${title} · ${workspace}` : title) : (workspace || head)
     const name = title || head
     // Several workspaces can hold a conversation with the same title, so the folder comes first.
     return workspace ? `${workspace} · ${name}` : name
@@ -440,7 +468,7 @@ export function apply(ctx, config) {
       const id = String(agent.id ?? '')
       if (!id) continue
       const meta = sessionMeta(agent)
-      items.push({ id, label: conversationLabel(agent, meta), active: id === lastActiveId, createdAt: Number(meta?.createdAt ?? 0) })
+      items.push({ id, label: conversationLabel(id, meta), active: id === selections.lastActiveId, createdAt: Number(meta?.createdAt ?? 0) })
     }
     // Newest first in the picker; the auto pick uses its own ordering below.
     items.sort((a, b) => b.createdAt - a.createdAt)
@@ -452,13 +480,28 @@ export function apply(ctx, config) {
    * message. Creation order answers a different question — a session from another workspace is
    * created all the time, which is how speech kept landing in the wrong one.
    */
-  let lastActiveId = ''
+  const selections = selectionsByFiber.get(fiber) ?? { lastActiveId: '', web: createWebSelection() }
+  if (fiber) selectionsByFiber.set(fiber, selections)
   try {
     ctx.on('agent/inbox/claimed', payload => {
       const id = String(payload?.agent?.id ?? '')
-      if (id) lastActiveId = id
+      if (id) selections.lastActiveId = id
     })
   } catch { /* hosts without the agent event feed fall back to creation order */ }
+
+  const webSelection = selections.web
+  ctx.inject(['connection'], function registerFishSelection(child) {
+    registerSelectionReports(child.connection, webSelection)
+  })
+
+  function promptRequest(sessionId, text) {
+    return {
+      requestId: `pet-voice-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      sessionId,
+      mode: 'queue',
+      content: [{ type: 'text', text }],
+    }
+  }
 
   async function deliver(agent, text) {
     // The chat view reconciles incoming `user/message` events by the request id the *client* minted,
@@ -469,12 +512,7 @@ export function apply(ctx, config) {
     try { controller = ctx.get('sessionController') } catch { controller = null }
     if (controller && typeof controller.prompt === 'function') {
       try {
-        await controller.prompt({
-          requestId: `pet-voice-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-          sessionId: agent.id,
-          mode: 'queue',
-          content: [{ type: 'text', text }],
-        }, AbortSignal.timeout(60000))
+        await controller.prompt(promptRequest(agent.id, text), AbortSignal.timeout(60000))
         log('info', `voice: sent through the session controller to ${String(agent.id ?? '').slice(0, 8)}`)
         return { ok: true }
       } catch (error) {
@@ -491,23 +529,64 @@ export function apply(ctx, config) {
     }
   }
 
-  /**
-   * Queue a spoken sentence as the user's next message. The conversation is the one chosen in the
-   * settings; with no choice it is the newest root conversation. It never falls through to another
-   * conversation: sending a sentence somewhere the user did not pick is worse than a clear failure.
-   */
-  async function submitTranscript(text) {
-    const { agents, roots } = rootAgents()
-    if (!agents) return { ok: false, reason: '没有 agent 服务' }
-    if (!roots.length) return { ok: false, reason: '当前没有打开的会话' }
-    const target = String((runtime.snapshot.voice || {}).target || '').trim()
-    if (target) {
-      const match = roots.find(agent => String(agent.id ?? '') === target)
-      if (!match) return { ok: false, reason: '选定的会话已关闭，请在设置里重选' }
-      return deliver(match, text)
+  function configuredVoiceRoute(voice = runtime.snapshot.voice) {
+    const target = String(voice?.target || '').trim()
+    if (target === FOLLOW_WEB_SELECTION) {
+      const controller = ctx.get('sessionController')
+      const registry = ctx.get('workspaceRegistry')
+      return { selection: webSelection, web: {
+        isArchived: id => registry?.archivedSessionIds?.includes(id) === true,
+        prompt: typeof controller?.prompt === 'function' ? async (id, content) => {
+          await controller.prompt(promptRequest(id, content), AbortSignal.timeout(60000))
+          log('info', `voice: sent to the selected Web conversation ${id.slice(0, 8)}`)
+        } : null,
+      } }
     }
-    const preferred = roots.find(agent => String(agent.id ?? '') === lastActiveId)
-    return deliver(preferred || roots[roots.length - 1], text)
+    const { agents, roots } = rootAgents()
+    if (!agents) return { reason: '没有 agent 服务' }
+    if (!roots.length) return { reason: '当前没有打开的会话' }
+    const agent = legacyVoiceDestination(target, selections.lastActiveId, roots)
+    return agent ? { agent } : { reason: '选定的会话已关闭，请在设置里重选' }
+  }
+
+  /** Preview the destination without creating or resuming an Agent. */
+  async function previewVoiceDestination() {
+    const voice = runtime.snapshot.voice
+    const wake = voice?.wakeEnabled === true && Boolean(voice.wakePhrase?.trim())
+    const hold = voice?.enabled !== false && voice?.autoSubmit !== false
+    if (!hold && !wake) return { status: 'disabled' }
+    const route = configuredVoiceRoute(voice)
+    if (route.agent) {
+      const { agent } = route
+      return { label: conversationLabel(agent.id, agent.session?.header ?? sessionMeta(agent), null, true), wakeOnly: !hold }
+    }
+    if (!route.web) return { status: 'unavailable' }
+    const id = webVoiceDestination(route.selection, route.web)
+    if (!id) return { status: 'unavailable' }
+    const query = ctx.get('sessionQuery')
+    if (typeof query?.observeSession !== 'function') return { status: 'unknown' }
+    const signal = AbortSignal.timeout(2500)
+    try {
+      const observation = await query.observeSession(id, { signal, projectionMode: 'all' })
+      try {
+        if (observation.header.origin === 'subagent' || route.web.isArchived(id)) return { status: 'unavailable' }
+        return { label: conversationLabel(id, observation.header, observation.projections?.values?.title, true), wakeOnly: !hold }
+      } finally {
+        observation[Symbol.dispose]()
+      }
+    } catch (error) {
+      if (error?.code === 'SESSION_QUERY_SESSION_NOT_FOUND') return { status: 'unavailable' }
+      throw error
+    }
+  }
+
+  /** Queue a spoken sentence according to the configured destination policy. */
+  async function submitTranscript(text) {
+    if (runtime.stopped) return { ok: false, reason: '桌宠正在重启或已停止' }
+    const route = configuredVoiceRoute()
+    if (route.web) return submitToWebSelection(route.selection, route.web, text)
+    if (route.agent) return deliver(route.agent, text)
+    return { ok: false, reason: route.reason }
   }
 
   /** Turn one recorded WAV into text and, unless disabled, into a user message. */
@@ -571,19 +650,17 @@ export function apply(ctx, config) {
     if (!text) return { text: '', submitted: false, seconds, reason: '没听清' }
     if (settings.autoSubmit === false) return { text, submitted: false, seconds, reason: '自动提交已关闭' }
     const sent = await submitTranscript(text)
-    return { text, submitted: sent.ok, seconds, reason: sent.reason || '' }
+    return { text, submitted: sent.ok, seconds, reason: sent.reason || '', code: sent.code }
   }
 
-  /** Recognise without submitting: the page decides whether a wake phrase was heard. */
-  /**
-   * The wake word is transcribed by the Host's own service, whatever `asrMode` says: it runs every
-   * 2.6 seconds, so a remote endpoint would be called all day for a phrase that is usually not there.
-   */
+  /** Recognise wake audio locally without submitting. The page applies the matching mode. */
   async function transcribeOnly(wav) {
     if (!Buffer.isBuffer(wav) || wav.length < 2048) return { text: '' }
     try {
-      const { text } = await recognise(wav, { ...(runtime.snapshot.voice || {}), asrMode: 'dsh' })
-      return { text }
+      const voice = runtime.snapshot.voice || {}
+      const phrase = String(voice.wakePhrase ?? '').trim()
+      const { text } = await recognise(wav, { ...voice, asrMode: 'dsh' })
+      return { text, match: matchWakeWord(text, phrase, voice.wakePinyin === true) }
     } catch {
       return { text: '' }
     }
@@ -594,7 +671,7 @@ export function apply(ctx, config) {
     const text = String(body?.text ?? '').trim()
     if (!text) return { submitted: false, reason: '没有内容' }
     const sent = await submitTranscript(text)
-    return { submitted: sent.ok, reason: sent.reason || '' }
+    return { submitted: sent.ok, reason: sent.reason || '', code: sent.code }
   }
 
   const handlers = {
@@ -608,6 +685,7 @@ export function apply(ctx, config) {
     moved: body => { rememberPosition(Number(body.x), Number(body.y)); return { ok: true } },
     settings: body => saveSettings(body.patch ?? {}),
     hidden: () => ({ ok: true }),
+    restart: restartRequest.request,
     quit: () => { stopHelper(); return { ok: true } },
     'reset-position': async () => {
       await saveSettings({ position: { x: undefined, y: undefined } })
@@ -619,6 +697,7 @@ export function apply(ctx, config) {
     voice: transcribeVoice,
     wake: transcribeOnly,
     'voice-text': submitText,
+    'voice-destination': previewVoiceDestination,
     sessions: () => conversations(),
     tts: httpVoice,
     live2d: async body => {
@@ -684,7 +763,7 @@ export function apply(ctx, config) {
       additionalProperties: false,
       properties: {
         text: { type: 'string', description: 'What the pet should show. Plain text; Markdown is reduced to its words.' },
-        interrupt: { type: 'boolean', description: 'Replace what the pet is currently showing instead of queueing after it.' },
+        interrupt: { type: 'boolean', description: 'Request replacing the current bubble instead of queueing. The pet queues it if bubble interruption protection is enabled.' },
         emotion: {
           type: 'string',
           enum: ['happy', 'sad', 'angry', 'fearful', 'disgusted', 'surprised', 'calm'],
@@ -723,11 +802,14 @@ export function apply(ctx, config) {
     try {
       switch (word) {
         case '':
-          return { kind: 'error', text: 'Usage: /desktop-pet <text> | show | hide | clear | status | settings' }
+          return { kind: 'error', text: 'Usage: /desktop-pet <text> | show | hide | restart | clear | status | settings' }
         case 'show':
           await start()
           if (runtime.error) throw new Error(runtime.error)
           return { kind: 'success', text: 'The pet window is shown.' }
+        case 'restart':
+          restartRequest.request()
+          return { kind: 'success', text: 'Fish with U restart requested. Existing DSH conversations are unaffected.' }
         case 'hide':
           runtime.helper?.send({ t: 'hide' })
           return { kind: 'success', text: 'The pet window is hidden. Use /desktop-pet show to bring it back.' }
@@ -763,24 +845,26 @@ export function apply(ctx, config) {
   ctx.effect(() => ctx.inject(['tools'], child => child.tools.register(tool)), 'fish-withu tool')
   ctx.effect(() => ctx.inject(['commands'], child => child.commands.register({
     name: 'desktop-pet',
-    description: 'Show text in the Fish with U bubble (or: show, hide, clear, status, settings)',
-    input: { hint: '<text> | show | hide | clear | status | settings' },
+    description: 'Show text in the Fish with U bubble (or: show, hide, restart, clear, status, settings)',
+    input: { hint: '<text> | show | hide | restart | clear | status | settings' },
     handler: commandHandler,
   })), 'fish-withu command')
 
   // ---- lifecycle ----------------------------------------------------------
 
+  const showOnStart = showAfterRestart.delete(fiber)
   ctx.effect(() => {
     void settingsWrite.then(async () => {
       if (runtime.stopped) return
       await refreshLive2d()
-      if (runtime.snapshot.enabled) await start()
+      if (runtime.snapshot.enabled || showOnStart) await start()
     }).catch(error => log('warn', `pet initialization failed: ${error.message}`))
     return async () => {
       runtime.stopped = true
-      runtime.helper?.stop()
+      restartRequest.dispose()
+      const helper = runtime.helper
       runtime.helper = null
-      await Promise.allSettled([positionWrite, runtime.starting])
+      await Promise.allSettled([helper?.stop(), helperClosing, positionWrite, settingsWrite, runtime.starting])
       await runtime.server?.close()
     }
   }, 'fish-withu window')
