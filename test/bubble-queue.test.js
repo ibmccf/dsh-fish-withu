@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { isBubbleLeadWindow, nextSpeechSegment, prepareSpeechBatch } from '../assets/bubble-queue.js'
+import { dropSpeechBatch, isBubbleLeadWindow, nextSpeechSegment, prepareSpeechBatch } from '../assets/bubble-queue.js'
 
 const first = { text: 'A' }
 const next = { text: 'B' }
@@ -28,6 +28,20 @@ test('a time-sensitive listening cue is not replayed after a protected bubble', 
   assert.deepEqual(prepareSpeechBatch(cue, { preventInterrupt: true, busy: true }), { chunks: [], replace: false })
   assert.deepEqual(prepareSpeechBatch(cue, { preventInterrupt: true, busy: false }), { chunks: cue.chunks, replace: false })
   assert.equal(prepareSpeechBatch(cue, { preventInterrupt: false, busy: true }).replace, true)
+})
+
+test('skipping a message drops only its own segments', () => {
+  const batch = {}
+  const other = {}
+  const waiting = [
+    { batch, text: 'its second part' },
+    { batch: {}, text: 'an older message' },
+    { batch: other, text: 'a later message' },
+    { batch, text: 'its last part' },
+  ]
+  assert.deepEqual(dropSpeechBatch(waiting, batch).map(chunk => chunk.text), ['an older message', 'a later message'])
+  assert.deepEqual(waiting.map(chunk => chunk.text), ['its second part', 'an older message', 'a later message', 'its last part'])
+  assert.deepEqual(dropSpeechBatch([], batch), [])
 })
 
 test('early visual handoff stays inside the same message', () => {

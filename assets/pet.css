@@ -58,6 +58,40 @@ html, body {
 #pet-wrap svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
 #pet-wrap svg { overflow: visible; pointer-events: none; }
 
+/* "思考中...." while the speech-destination session is mid-task. Drawn inside the pet
+   window above the canvas/sprite (its own stacking layer in #pet-wrap), so it always
+   sits in front of the model; the speech bubble and settings panel stay above it.
+   pet.js positions it from the panel's thinking settings (anchor + offsets, font,
+   colour, outline); these declarations are the defaults before a config arrives. */
+#thinking {
+  position: absolute;
+  left: 50%;
+  top: 42%;
+  transform: translate(-50%, -50%);
+  z-index: 3;
+  pointer-events: none;
+  white-space: nowrap;
+  font-weight: 600;
+  line-height: 1.2;
+  color: var(--ink);
+  text-shadow:
+    0 0 3px var(--bubble), 0 0 3px var(--bubble), 0 0 3px var(--bubble),
+    1px 0 0 var(--bubble), -1px 0 0 var(--bubble), 0 1px 0 var(--bubble), 0 -1px 0 var(--bubble);
+}
+#thinking .thinking-char {
+  display: inline-block;
+  animation: thinking-wave 1.15s ease-in-out infinite;
+  animation-delay: calc(var(--i, 0) * 110ms);
+  will-change: transform;
+}
+@keyframes thinking-wave {
+  0%, 100% { transform: translateY(0.16em); }
+  50% { transform: translateY(-0.2em); }
+}
+@media (prefers-reduced-motion: reduce) {
+  #thinking .thinking-char { animation: none; }
+}
+
 /* ---- built-in sprite life ------------------------------------------------ */
 .pet-whole { animation: pet-breathe 3.8s ease-in-out infinite; transform-origin: 100px 186px; }
 .pet-eye { animation: pet-blink 5.4s infinite; transform-box: fill-box; transform-origin: 50% 50%; }
@@ -169,6 +203,8 @@ body.talking .pet-mouth-open { opacity: 1; animation: pet-talk 170ms ease-in-out
   cursor: pointer;
 }
 #menu button:hover, #menu button:focus-visible { background: var(--surface-soft); outline: none; }
+#menu button:disabled { opacity: 0.45; cursor: default; }
+#menu button:disabled:hover, #menu button:disabled:focus-visible { background: transparent; }
 
 /* ---- settings panel ----------------------------------------------------- */
 #panel {
@@ -242,6 +278,30 @@ body.talking .pet-mouth-open { opacity: 1; animation: pet-talk 170ms ease-in-out
 }
 #panel-tabs button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .tab-panel[hidden] { display: none; }
+/* Collapsible settings group (the "思考中...." appearance): a header row whose toggle
+   expands the fieldset below; the on/off switch rides in the header itself. */
+.collapse-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 5px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+.collapse-toggle::before { content: '▸'; flex: 0 0 auto; color: var(--ink-soft); }
+.collapse-toggle[aria-expanded="true"]::before { content: '▾'; }
+.collapse-toggle:hover { background: var(--surface-soft); }
+.collapse-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+fieldset.collapse-body { border: 0; margin: 0; padding: 0 0 0 10px; min-width: 0; }
+fieldset.collapse-body:disabled { opacity: 0.55; }
 .tab-panel > h3:first-child { margin-top: 0; }
 #panel h3 { margin: 14px 0 6px; font-size: 12px; font-weight: 600; color: var(--ink-soft); text-transform: none; }
 #panel h3:first-child { margin-top: 0; }

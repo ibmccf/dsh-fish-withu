@@ -11,9 +11,11 @@
  */
 import { createWakeUtterance, WAKE_WINDOW_MS, wakeWindow } from './wake-audio.js'
 import { createMicMeter } from './mic-meter.js'
-import { isBubbleLeadWindow, nextSpeechSegment, prepareSpeechBatch } from './bubble-queue.js'
+import { dropSpeechBatch, isBubbleLeadWindow, nextSpeechSegment, prepareSpeechBatch } from './bubble-queue.js'
 import { createSpeechLookahead } from './speech-lookahead.js'
 import { createBubbleReveal } from './bubble-reveal.js'
+import { normalizeThinkingStyle, thinkingFontSize, thinkingTextShadow } from './thinking-style.js'
+import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
 
 (() => {
   'use strict'
@@ -27,6 +29,7 @@ import { createBubbleReveal } from './bubble-reveal.js'
   const els = {
     wrap: $('pet-wrap'), sprite: $('sprite'), canvas: $('live2d'), bubble: $('bubble'),
     bubbleText: $('bubble-text'), bubbleMore: $('bubble-more'), bubbleTail: $('bubble-tail'), menu: $('menu'), panel: $('panel'),
+    thinking: $('thinking'), thinkingText: $('thinking-text'),
   }
 
   const BASE = 240
@@ -37,6 +40,7 @@ import { createBubbleReveal } from './bubble-reveal.js'
   const TEXT = {
     zh: {
       settings: '设置', hide: '隐藏桌宠', restart: '重启桌宠', quit: '退出桌宠', saySomething: '说点什么…',
+      skipMessage: '跳过本次对话',
       restartStarting: '正在重启桌宠…', restartFailed: '无法重启桌宠：{e}',
       menuVoiceTarget: '语音预计发送到', menuVoiceWakeTarget: '唤醒语音预计发送到',
       menuVoiceLoading: '正在查询…', menuVoiceUnavailable: '无可用会话', menuVoiceDisabled: '未开启语音发送', menuVoiceUnknown: '暂无法查询',
@@ -69,6 +73,12 @@ import { createBubbleReveal } from './bubble-reveal.js'
       live2dPickModel: '选择模型文件夹…', live2dPickCore: '选择运行时文件夹…', live2dClear: '清除',
       live2dScale: '模型缩放', live2dOffsetY: '垂直偏移',
       touchMask: '触控区域裁切', touchMaskNote: '只在桌宠轮廓内拦截触控。',
+      outfitSwitches: '服装开关',
+      chestClothes: '胸衣', chestClothesNote: '开启后每个动作都保持胸口衣服穿着。',
+      steelBasin: '钢盆', steelBasinNote: '开启后一直戴着大钢盆。',
+      longSkirt: '长裙', longSkirtNote: '开启后切换为长裙，关闭恢复默认裙子。',
+      bodyType: '体型',
+      bodyDefault: '默认体型', bodyType1: '体型1', bodyType2: '体型2',
       live2dNotice: '本内容使用了 Live2D Inc. 拥有版权的样本数据，样本数据的使用遵循 Live2D Inc. 规定的条款与条件。本内容由作者自行制作。',
       live2dWorking: '正在处理…', pickModelTitle: '选择包含 *.model3.json 的文件夹', pickCoreTitle: '选择包含 live2dcubismcore.min.js 的文件夹',
       sApi: '接口', apiNote: '在 DSH 对话里输入 /desktop-pet 文字，或让模型调用 pet_say 工具，桌宠就会用气泡说出来。',
@@ -99,9 +109,29 @@ import { createBubbleReveal } from './bubble-reveal.js'
       downloadFailed: '下载失败：{e}', clickHint: '点击气泡可跳过当前这段',
       listening: '● 在听…', voiceSending: '识别中…', voiceEmpty: '没听清，再说一次', voiceFailed: '语音识别失败',
       voiceNoMic: '拿不到麦克风，检查系统权限', voiceNotSent: '已识别，但没有可发送的会话',
+      voiceCancelled: '已取消',
+      voiceCancelOnClick: '点桌宠取消语音输入',
+      voiceCancelOnClickNote: '语音输入或识别中时，点一下桌宠即取消本次输入并丢弃录音，不发送到会话。',
+      thinking: '思考中....',
+      permission: '!!申请权限!!',
+      thinkingText: '思考中文本',
+      thinkingTextNote: '目标会话等待权限申请时，会改显下面的权限文本。',
+      permissionText: '权限文本',
+      permissionTextNote: '目标会话等待权限申请时显示的文字。',
+      voiceShowThinking: '会话忙碌时显示“思考中....”',
+      voiceShowThinkingNote: '语音预计发送到的会话正在执行任务时，在桌宠模型前方波浪显示。',
+      thinkingSettings: '「思考中....」设置',
+      thinkingOffsetY: '上下偏移 (px)',
+      thinkingFontSize: '字号 (px)',
+      thinkingFontSizeNote: '0 表示随桌宠大小自动缩放。',
+      thinkingOutline: '描边宽度 (px)',
+      thinkingOutlineNote: '0 表示无描边。',
+      thinkingOutlineColor: '描边颜色',
+      thinkingOutlineColorNote: '留空时跟随气泡背景色。',
     },
     en: {
       settings: 'Settings', hide: 'Hide pet', restart: 'Restart pet', quit: 'Quit pet', saySomething: 'Say something…',
+      skipMessage: 'Skip this message',
       restartStarting: 'Restarting the pet…', restartFailed: 'Could not restart the pet: {e}',
       menuVoiceTarget: 'Speech destination', menuVoiceWakeTarget: 'Wake-word speech destination',
       menuVoiceLoading: 'Checking…', menuVoiceUnavailable: 'No available conversation', menuVoiceDisabled: 'Speech sending is off', menuVoiceUnknown: 'Couldn’t check destination',
@@ -134,6 +164,12 @@ import { createBubbleReveal } from './bubble-reveal.js'
       live2dPickModel: 'Pick model folder…', live2dPickCore: 'Pick runtime folder…', live2dClear: 'Clear',
       live2dScale: 'Model scale', live2dOffsetY: 'Vertical offset',
       touchMask: 'Clip to her silhouette', touchMaskNote: 'Only the visible pet silhouette intercepts pointer input.',
+      outfitSwitches: 'Outfit switches',
+      chestClothes: 'Chest clothing', chestClothesNote: 'Keep her chest clothing on in every pose.',
+      steelBasin: 'Steel basin', steelBasinNote: 'Keep the big steel basin on.',
+      longSkirt: 'Long skirt', longSkirtNote: 'Switch to the long skirt; off restores the default skirt.',
+      bodyType: 'Body type',
+      bodyDefault: 'Default', bodyType1: 'Type 1', bodyType2: 'Type 2',
       live2dNotice: 'This content uses sample data owned and copyrighted by Live2D Inc. The sample data are utilized in accordance with terms and conditions set by Live2D Inc. This content itself is created at the author\'s sole discretion.',
       live2dWorking: 'Working…', pickModelTitle: 'Select the folder that contains *.model3.json', pickCoreTitle: 'Select the folder that contains live2dcubismcore.min.js',
       sApi: 'Interface', apiNote: 'Type /desktop-pet <text> in a DSH conversation, or let the model call the pet_say tool, and the pet shows it in a bubble.',
@@ -165,6 +201,25 @@ import { createBubbleReveal } from './bubble-reveal.js'
       listening: '● Listening…', voiceSending: 'Transcribing…', voiceEmpty: 'Did not catch that — try again',
       voiceFailed: 'Speech recognition failed', voiceNoMic: 'No microphone access — check the system permission',
       voiceNotSent: 'Recognised, but no conversation to send it to',
+      voiceCancelled: 'Cancelled',
+      voiceCancelOnClick: 'Click the pet to cancel speech input',
+      voiceCancelOnClickNote: 'While recording or recognising, one click cancels this input and discards the audio — nothing is sent.',
+      thinking: 'Thinking....',
+      permission: '!!Permission needed!!',
+      thinkingText: 'Thinking text',
+      thinkingTextNote: 'While the destination session waits on a permission approval, the permission text below shows instead.',
+      permissionText: 'Permission text',
+      permissionTextNote: 'Shown while the destination session waits on a permission approval.',
+      voiceShowThinking: 'Show “Thinking....” while the session is busy',
+      voiceShowThinkingNote: 'While the session speech is headed for is mid-task, wave this in front of the pet model.',
+      thinkingSettings: '“Thinking....” settings',
+      thinkingOffsetY: 'Vertical offset (px)',
+      thinkingFontSize: 'Font size (px)',
+      thinkingFontSizeNote: '0 scales with the pet’s size.',
+      thinkingOutline: 'Outline width (px)',
+      thinkingOutlineNote: '0 draws no outline.',
+      thinkingOutlineColor: 'Outline colour',
+      thinkingOutlineColorNote: 'Empty follows the bubble background.',
     },
   }
 
@@ -193,7 +248,7 @@ import { createBubbleReveal } from './bubble-reveal.js'
   let speechWaiters = new Map()
   let folderWaiters = new Map()
   let idCounter = 0
-  const live2d = { key: '', app: null, model: null, visible: null, box: null, error: '', chestIndex: -1, gesture: false, parts: null }
+  const live2d = { key: '', app: null, model: null, visible: null, box: null, error: '', chestIndex: -1, basinIndex: -1, skirtIndex: -1, bodyIndex: -1, basinForced: false, skirtForced: false, gesture: false, parts: null }
   let mouthLevel = 0
   let talking = false
 
@@ -224,6 +279,12 @@ import { createBubbleReveal } from './bubble-reveal.js'
     try { data = text ? JSON.parse(text) : null } catch { data = null }
     if (!response.ok) throw new Error((data && data.error) || `HTTP ${response.status}`)
     return data
+  }
+
+  /** A timeout that a tap-to-cancel abort can pre-empt (voice requests carry both). */
+  function requestSignal(controller, timeoutMs) {
+    const timeout = AbortSignal.timeout(timeoutMs)
+    return controller && AbortSignal.any ? AbortSignal.any([controller.signal, timeout]) : timeout
   }
 
   function report(level, message) {
@@ -302,6 +363,7 @@ import { createBubbleReveal } from './bubble-reveal.js'
       } catch (error) { report('error', error) }
     })
     source.addEventListener('say', event => { if (settingsWindow) return; try { enqueue(JSON.parse(event.data)) } catch (error) { report('error', error) } })
+    source.addEventListener('thinking', event => { if (settingsWindow) return; try { const data = JSON.parse(event.data); setThinking(data?.active === true, data?.permission === true) } catch {} })
     source.addEventListener('clear', () => clearQueue())
     source.addEventListener('effect', event => { try { const data = JSON.parse(event.data); if (data.name === 'pop') clickEffect(); if (data.name === 'open-settings') togglePanel(true) } catch {} })
     source.onerror = () => { /* EventSource reconnects on its own */ }
@@ -315,6 +377,69 @@ import { createBubbleReveal } from './bubble-reveal.js'
     cfg = next.config
     const before = previous && previous.config ? previous.config : null
     applyConfig(before)
+    setThinking(next?.status?.thinking?.active === true, next?.status?.thinking?.permission === true)
+  }
+
+  // ---- "思考中...." ---------------------------------------------------------
+  // The destination session is mid-task: one character per span, each bobbing on a
+  // staggered delay so the whole word travels like a wave. Positioning follows the
+  // measured model box (anchor + offsets, like the bubbles), falling back to the
+  // wrap centre for the built-in sprite; appearance comes from the panel settings.
+
+  let thinkingActive = false
+  let thinkingPermission = false
+  let thinkingTextBuilt = ''
+
+  function buildThinkingText() {
+    if (!els.thinkingText) return
+    // Waiting on a permission approval swaps the text outright; otherwise the
+    // panel's custom text wins over the localized default. Each mode has its own
+    // custom text, with the localized string as the empty-field fallback.
+    const style = normalizeThinkingStyle(cfg?.voice?.thinking)
+    const full = thinkingPermission
+      ? style.permissionText || t('permission')
+      : style.text || t('thinking')
+    els.thinking.setAttribute('aria-label', full)
+    if (full === thinkingTextBuilt && els.thinkingText.childElementCount > 0) return
+    thinkingTextBuilt = full
+    els.thinkingText.replaceChildren(...[...full].map((char, index) => {
+      const span = el('span', { class: 'thinking-char' })
+      span.style.setProperty('--i', String(index))
+      span.textContent = char
+      return span
+    }))
+  }
+
+  function placeThinking() {
+    if (!els.thinking || !cfg) return
+    const style = normalizeThinkingStyle(cfg.voice?.thinking)
+    const wrapWidth = els.wrap.clientWidth || boxSize()
+    const box = live2d.box
+    // Same anchoring as the bubbles (anchor + pixel offsets), over the measured model.
+    const x = (box ? box.left + box.width / 2 : wrapWidth / 2) + style.offsetX
+    const y = (box ? box.top + box.height * style.anchor : wrapWidth * style.anchor) + style.offsetY
+    const node = els.thinking.style
+    node.left = `${x}px`
+    node.top = `${y}px`
+    node.fontSize = `${thinkingFontSize(style, wrapWidth)}px`
+    node.fontFamily = style.fontFamily
+    node.color = style.color
+    node.textShadow = thinkingTextShadow(style)
+  }
+
+  function setThinking(active, permission) {
+    if (!els.thinking) return
+    const on = active === true && cfg?.voice?.showThinking !== false
+    const mode = permission === true
+    if (on === thinkingActive && mode === thinkingPermission) {
+      if (on) { buildThinkingText(); placeThinking() }
+      return
+    }
+    thinkingActive = on
+    thinkingPermission = mode
+    buildThinkingText()
+    els.thinking.classList.toggle('hidden', !on)
+    if (on) placeThinking()
   }
 
   function applyConfig(before) {
@@ -333,6 +458,8 @@ import { createBubbleReveal } from './bubble-reveal.js'
     els.wrap.style.width = `${size}px`
     els.wrap.style.height = `${size}px`
     els.wrap.style.opacity = String(clamp(Number(cfg.opacity) || 1, 0.2, 1))
+    buildThinkingText()
+    placeThinking()
     document.documentElement.lang = cfg.language === 'en' ? 'en' : 'zh-CN'
     document.body.classList.toggle('talking', talking)
     syncTouchMask()
@@ -440,6 +567,7 @@ import { createBubbleReveal } from './bubble-reveal.js'
     const size = boxSize()
     els.wrap.style.width = `${size}px`
     els.wrap.style.height = `${size}px`
+    if (thinkingActive) placeThinking()
     if (live2d.app && lastFitBox !== size) {
       lastFitBox = size
       try { fitLive2d() } catch (error) { fallbackLive2d(error) }
@@ -632,6 +760,7 @@ import { createBubbleReveal } from './bubble-reveal.js'
     live2d.box = null
     els.canvas.classList.add('hidden')
     els.sprite.classList.remove('hidden')
+    if (thinkingActive) placeThinking()
     syncLayout()
     revealPage()
   }
@@ -731,8 +860,14 @@ import { createBubbleReveal } from './bubble-reveal.js'
     live2d.error = ''
     live2d.gesture = false
     live2d.parts = null
-    // Cached once per model: -1 means this rig has no chest-clothing parameter at all.
+    // Cached once per model: -1 means this rig has no such outfit parameter at all
+    // (a foreign model must never be written blindly — the outfit switches included).
     try { live2d.chestIndex = internal.coreModel.getParameterIndex('Clothes3') } catch { live2d.chestIndex = -1 }
+    try { live2d.basinIndex = internal.coreModel.getParameterIndex('key10') } catch { live2d.basinIndex = -1 }
+    try { live2d.skirtIndex = internal.coreModel.getParameterIndex('Clothes1') } catch { live2d.skirtIndex = -1 }
+    try { live2d.bodyIndex = internal.coreModel.getParameterIndex('Clothes2') } catch { live2d.bodyIndex = -1 }
+    live2d.basinForced = false
+    live2d.skirtForced = false
     panelNote = t('loaded', { name: info.modelName || '' })
     report('info', `Live2D model loaded: ${info.modelName || 'unnamed'}`)
     els.sprite.classList.add('hidden')
@@ -854,6 +989,7 @@ import { createBubbleReveal } from './bubble-reveal.js'
     // Canvas units -> CSS pixels of the current pet box, for hit testing.
     const scale = boxSize() / CANVAS
     live2d.box = { left: left * scale, top: top * scale, width: width * scale, height: height * scale }
+    if (thinkingActive) placeThinking()
     lastHit = ''
     syncLayout()
     // The model is on screen now: this is the first frame worth showing.
@@ -1170,6 +1306,34 @@ import { createBubbleReveal } from './bubble-reveal.js'
     // something actually moved it, so a future outfit toggle is not fought every single frame.
     if (cfg?.live2d?.chestClothes !== false && live2d.chestIndex >= 0 && core.getParameterValueById('Clothes3') !== 1) {
       core.setParameterValueById('Clothes3', 1)
+    }
+    // The other two outfit switches follow the same rule: while on, the item is kept on in
+    // every pose (`Exp3/钢盆` is key10 = 1, `Exp3/裙子切换` is Clothes1 = -1 — the physics
+    // chain reads Clothes1, so the correction lands before it runs). Switching back off
+    // restores the rig's default once, instead of leaving the forced value behind forever.
+    if (cfg?.live2d?.steelBasin === true && live2d.basinIndex >= 0) {
+      if (core.getParameterValueById('key10') !== 1) core.setParameterValueById('key10', 1)
+      live2d.basinForced = true
+    } else if (live2d.basinForced) {
+      live2d.basinForced = false
+      if (live2d.basinIndex >= 0) core.setParameterValueById('key10', 0)
+    }
+    if (cfg?.live2d?.longSkirt === true && live2d.skirtIndex >= 0) {
+      if (core.getParameterValueById('Clothes1') !== -1) core.setParameterValueById('Clothes1', -1)
+      live2d.skirtForced = true
+    } else if (live2d.skirtForced) {
+      live2d.skirtForced = false
+      if (live2d.skirtIndex >= 0) core.setParameterValueById('Clothes1', 0)
+    }
+    // Body type: `Exp3/默认体型·体型1·体型2` are Clothes2 = 0 / 0.4 / 1 (Add onto the 0
+    // baseline), and the physics chain reads Clothes2 — so the selection is corrected
+    // here, before it runs. The 0.4 step compares with a tolerance: Cubism stores
+    // float32, which reads back as 0.40000000596… and would "differ" every frame.
+    if (live2d.bodyIndex >= 0) {
+      const bodyValue = cfg?.live2d?.bodyType === 'type2' ? 1 : cfg?.live2d?.bodyType === 'type1' ? 0.4 : 0
+      if (Math.abs(core.getParameterValueById('Clothes2') - bodyValue) > 0.001) {
+        core.setParameterValueById('Clothes2', bodyValue)
+      }
     }
     // Listening pose — lean forward (`LeanInput`, the same input `Exp3/前倾` uses), the "loading"
     // glasses (`key8`) and the smug eyes (`key6`). It is held while she records *and* while the
@@ -1841,6 +2005,26 @@ import { createBubbleReveal } from './bubble-reveal.js'
     hideBubble()
   }
 
+  /**
+   * End the message that is on screen right now: the rest of its segments, the clip that is playing
+   * and the continuation already prepared. A message that is still waiting behind it — the queue can
+   * hold one, with interruption protection on or when the request did not ask to interrupt — plays
+   * next; `clearQueue` is the one that drops those too.
+   */
+  function skipMessage() {
+    if (!current) return
+    const batch = current.batch
+    speechLookahead.cancel()
+    currentPlayback?.abort()
+    currentPlayback = null
+    queuedPreview = null
+    queue = dropSpeechBatch(queue, batch)
+    sendHost({ t: 'stop-speech' })
+    setTalking(false)
+    current = null
+    void advance()
+  }
+
   els.bubble.addEventListener('click', () => {
     if (!current) return
     // Skip the playing segment, not its already visible preview.
@@ -1858,7 +2042,7 @@ import { createBubbleReveal } from './bubble-reveal.js'
   // `api/voice`, which answers with the transcript (and, unless disabled, sends
   // it to the conversation as the user's next message).
 
-  const talk = { hold: null, active: false, busy: false, posed: false, chunks: [], stream: null, context: null, source: null, node: null, rate: 48000, settle: 0, ring: null, metered: 0 }
+  const talk = { hold: null, active: false, busy: false, posed: false, chunks: [], stream: null, context: null, source: null, node: null, rate: 48000, settle: 0, ring: null, metered: 0, generation: 0, request: null }
 
   function setListening(value) {
     // The native host draws the chest bubble, so the DOM pill would be a second "listening" bubble.
@@ -2042,6 +2226,11 @@ import { createBubbleReveal } from './bubble-reveal.js'
     // drop in the gap between closing the microphone and starting the request.
     talk.busy = true
     talk.active = false
+    // A tap-to-cancel bumps the generation and aborts the controller: every await below
+    // re-checks it, so a cancelled clip can neither be recognised nor shown.
+    const generation = ++talk.generation
+    const controller = new AbortController()
+    talk.request = controller
     setListening(false)
     const rate = talk.rate
     try { talk.node?.disconnect(); talk.source?.disconnect() } catch { /* already gone */ }
@@ -2050,34 +2239,56 @@ import { createBubbleReveal } from './bubble-reveal.js'
     const chunks = talk.chunks
     talk.chunks = []
     try {
+      if (generation !== talk.generation) return
       const samples = flatten(chunks)
       if (samples.length < rate * 0.25) { showVoiceBubble(t('voiceEmpty'), 2500); return }
       showVoiceBubble(t('voiceSending'))
       const wav = encodeWav(resample(samples, rate, 16000), 16000)
       const response = await fetch('api/voice', {
         method: 'POST', body: wav, credentials: 'same-origin',
-        headers: { 'content-type': 'application/octet-stream' }, signal: AbortSignal.timeout(70000),
+        headers: { 'content-type': 'application/octet-stream' }, signal: requestSignal(controller, 70000),
       })
       const result = await response.json().catch(() => null)
+      if (generation !== talk.generation) return
       if (!response.ok) throw new Error(result?.error || `HTTP ${response.status}`)
       if (!result?.text) { showVoiceBubble(t('voiceEmpty'), 2500); return }
       // The transcript belongs to the chest bubble only: not spoken, not queued as her speech.
       showVoiceResult(result.text, result)
     } catch (error) {
+      if (generation !== talk.generation) return
       report('warn', `voice: ${error && error.message || error}`)
       showVoiceBubble(t('voiceFailed'), 3000)
     } finally {
-      talk.busy = false
-      // Nothing to recognise, a failed request or a normal transcript: the listening pose goes back to
-      // idle in every one of those cases.
-      releaseListeningPose()
+      if (talk.request === controller) talk.request = null
+      if (generation === talk.generation) {
+        talk.busy = false
+        // Nothing to recognise, a failed request or a normal transcript: the listening pose goes back to
+        // idle in every one of those cases.
+        releaseListeningPose()
+      }
     }
+  }
+
+  /** Throw a held recording away: no recognition, nothing sent. The release that follows
+   *  finds `active` already false, so it cannot turn into a send. */
+  async function cancelListening() {
+    if (!talk.active) return
+    talk.generation += 1
+    talk.active = false
+    setListening(false)
+    try { talk.node?.disconnect(); talk.source?.disconnect() } catch { /* already gone */ }
+    try { talk.stream?.getTracks().forEach(track => track.stop()) } catch { /* already gone */ }
+    try { await talk.context?.close() } catch { /* already gone */ }
+    talk.chunks = []
+    talk.busy = false
+    releaseListeningPose()
+    showVoiceBubble(t('voiceCancelled'), 1800)
   }
 
   // ---- experimental wake word --------------------------------------------
   // The local recogniser checks each 2.6 s batch with a short lead-in from the preceding batch.
   // After a hit, only fresh audio is recognised so the command is not submitted twice.
-  const wake = { active: false, starting: false, generation: 0, stream: null, context: null, source: null, node: null, chunks: [], tail: null, utterance: null, searchKey: '', timer: null, rate: 48000, busy: false, collectUntil: 0, parts: [] }
+  const wake = { active: false, starting: false, generation: 0, stream: null, context: null, source: null, node: null, chunks: [], tail: null, utterance: null, searchKey: '', timer: null, rate: 48000, busy: false, collectUntil: 0, parts: [], request: null, submitting: false }
 
   function wakePhrase() { return String(cfg?.voice?.wakePhrase ?? '').trim() }
 
@@ -2158,6 +2369,9 @@ import { createBubbleReveal } from './bubble-reveal.js'
     wake.active = false
     wake.generation += 1
     wake.busy = false
+    wake.submitting = false
+    try { wake.request?.abort() } catch { /* already gone */ }
+    wake.request = null
     wake.tail = null
     wake.utterance = null
     clearInterval(wake.timer)
@@ -2171,6 +2385,24 @@ import { createBubbleReveal } from './bubble-reveal.js'
     setListening(false)
     releaseListeningPose()
     showVoiceBubble('')
+  }
+
+  /** Cancel the current wake-word turn only: collected audio and any in-flight cycle are
+   *  dropped, but wake-word detection stays armed for the next attempt. */
+  function cancelWakeTurn() {
+    wake.generation += 1
+    wake.busy = false
+    wake.submitting = false
+    try { wake.request?.abort() } catch { /* already gone */ }
+    wake.request = null
+    wake.collectUntil = 0
+    wake.parts = []
+    wake.chunks = []
+    wake.tail = null
+    wake.utterance?.reset()
+    setListening(false)
+    releaseListeningPose()
+    showVoiceBubble(t('voiceCancelled'), 1800)
   }
 
   function syncWake() {
@@ -2204,11 +2436,13 @@ import { createBubbleReveal } from './bubble-reveal.js'
     const { samples, tail } = wakeWindow(fresh, wake.tail, wake.rate, searching && !standalone)
     wake.tail = tail
     wake.busy = true
+    const controller = new AbortController()
+    wake.request = controller
     try {
       if (!standalone && fresh.length < wake.rate * 0.8) return
       const response = await fetch('api/wake', {
         method: 'POST', body: encodeWav(resample(samples, wake.rate, 16000), 16000), credentials: 'same-origin',
-        headers: { 'content-type': 'application/octet-stream' }, signal: AbortSignal.timeout(30000),
+        headers: { 'content-type': 'application/octet-stream' }, signal: requestSignal(controller, 30000),
       })
       if (!response.ok) throw new Error(`HTTP ${response.status}`)
       const result = await response.json()
@@ -2235,8 +2469,11 @@ import { createBubbleReveal } from './bubble-reveal.js'
         wake.collectUntil = Date.now() + wakeIdle()
       }
     } catch (error) {
+      // A cancelled cycle (tap-to-cancel bumped the generation) is not a failure to log.
+      if (generation !== wake.generation) return
       report('warn', `wake cycle: ${error && error.message || error}`)
     } finally {
+      if (wake.request === controller) wake.request = null
       if (generation === wake.generation) wake.busy = false
       if (generation === wake.generation && wake.collectUntil && Date.now() >= wake.collectUntil) {
         wake.collectUntil = 0
@@ -2255,15 +2492,24 @@ import { createBubbleReveal } from './bubble-reveal.js'
   }
 
   async function submitSpoken(text) {
+    const generation = wake.generation
+    const controller = new AbortController()
+    wake.request = controller
+    wake.submitting = true
     try {
       const response = await fetch('api/voice-text', {
         method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ text }),
+        body: JSON.stringify({ text }), signal: controller.signal,
       })
       const result = await response.json().catch(() => null)
+      if (generation !== wake.generation) return
       showVoiceResult(text, result)
     } catch (error) {
+      if (generation !== wake.generation) return
       report('warn', `wake submit: ${error && error.message || error}`)
+    } finally {
+      if (wake.request === controller) wake.request = null
+      if (generation === wake.generation) wake.submitting = false
     }
   }
 
@@ -2273,9 +2519,20 @@ import { createBubbleReveal } from './bubble-reveal.js'
   // press and reacts to the result, so the window cannot drift.
 
   let press = null
+  // Set when a second pointer cancelled a held recording: the release of the first
+  // pointer must not then read as a fresh click (pop) on top of the cancellation.
+  let suppressClick = false
 
   els.wrap.addEventListener('pointerdown', event => {
+    // A second finger landing while the first still holds her for push-to-talk: the held
+    // pointer cannot click again, so this is the tap that cancels the recording.
+    if (press && event.pointerId !== press.id && talk.active && cancelOnClickEnabled(cfg?.voice)) {
+      suppressClick = true
+      void cancelListening()
+      return
+    }
     if (event.button !== 0 || !event.isPrimary || press || !cfg || panelOpen) return
+    suppressClick = false
     // A finger arrives as a pointer with a different type: the host cannot follow the mouse cursor
     // for it, so it gets the raw screen coordinates and the page drives the movement.
     const touch = event.pointerType !== 'mouse'
@@ -2298,7 +2555,38 @@ import { createBubbleReveal } from './bubble-reveal.js'
     els.wrap.classList.remove('dragging')
   }
 
+  /**
+   * One tap on the pet while speech is in flight cancels that input instead of the
+   * usual click pop: the recording is discarded, recognition is aborted (and the
+   * Host drops the transcript), or the wake-word turn is thrown away. Returns
+   * whether anything was cancelled. The held recording is not reachable this way —
+   * its pointer is still down — the second-pointer path in `pointerdown` owns it.
+   */
+  function cancelVoiceInput() {
+    const target = voiceCancelTarget({
+      talkActive: talk.active,
+      talkBusy: talk.busy,
+      wakeCollecting: wake.collectUntil > 0,
+      wakeSubmitting: wake.submitting,
+    })
+    if (!target) return false
+    if (target === 'talk-hold') { void cancelListening(); return true }
+    if (target === 'talk') {
+      talk.generation += 1
+      try { talk.request?.abort() } catch { /* already gone */ }
+      talk.request = null
+      talk.busy = false
+      releaseListeningPose()
+      showVoiceBubble(t('voiceCancelled'), 1800)
+      return true
+    }
+    cancelWakeTurn()
+    return true
+  }
+
   function petClicked() {
+    if (suppressClick) { suppressClick = false; return }
+    if (cancelOnClickEnabled(cfg?.voice) && cancelVoiceInput()) return
     clickEffect()
     api('click', {}).catch(() => {})
   }
@@ -2437,6 +2725,9 @@ import { createBubbleReveal } from './bubble-reveal.js'
   function openMenu(x, y) {
     report('info', 'Pet context menu opened')
     const items = [
+      // Offered greyed out instead of appearing and disappearing between openings, so the list keeps
+      // the same shape whether or not she is talking.
+      { key: 'skipMessage', enabled: current !== null, run: skipMessage },
       { key: 'saySomething', run: () => { togglePanel(true); const input = els.panel.querySelector('[data-role="say"]'); if (input) input.focus() } },
       { key: 'settings', run: () => togglePanel(true) },
       { key: 'hide', run: () => { sendHost({ t: 'hide' }); api('hidden', {}).catch(() => {}) } },
@@ -2461,6 +2752,7 @@ import { createBubbleReveal } from './bubble-reveal.js'
       button.type = 'button'
       button.textContent = t(item.key)
       button.setAttribute('role', 'menuitem')
+      if (item.enabled === false) { button.disabled = true; button.setAttribute('aria-disabled', 'true') }
       button.addEventListener('click', () => { closeMenu(); item.run() })
       els.menu.appendChild(button)
     }
@@ -2576,6 +2868,9 @@ import { createBubbleReveal } from './bubble-reveal.js'
     const name = el('label', { text: label })
     if (!description) return el('div', { class: 'row' }, [name, control])
     const input = control.matches('input, select') ? control : control.querySelector('input, select')
+    // A control with no input/select inside (e.g. a button group) has nowhere to hang
+    // the hint: render the plain row instead of throwing and blanking the whole panel.
+    if (!input) return el('div', { class: 'row' }, [name, control])
     return el('div', { class: 'row' }, [name, control, describeSetting(name, input, description)])
   }
 
@@ -2689,11 +2984,19 @@ import { createBubbleReveal } from './bubble-reveal.js'
   // The panel is split into tabs: ten headings down one scroll column made every setting hard to
   // find. `panelTab` survives a re-render, so saving a value does not jump back to the first tab.
   let panelTab = 'look'
+  // The collapsible "思考中...." group keeps its state across panel re-renders, like the tab.
+  let thinkingSettingsOpen = false
   let micMeter
   window.addEventListener('pagehide', () => micMeter?.stop())
   const tabTitles = { look: 'tabLook', bubble: 'tabBubble', sound: 'tabSound', model: 'tabModel', voice: 'tabVoice', api: 'tabApi' }
 
+  // The panel is swapped in only once built, so a throw mid-build would leave it
+  // blank (or frozen) with no trace: keep the last good render and log instead.
   function renderPanel() {
+    try { renderPanelInner() } catch (error) { report('error', `settings panel: ${error && error.message || error}`) }
+  }
+
+  function renderPanelInner() {
     if (!cfg || !panelOpen) return
     // A slider is held right now: the DOM it lives in must not be replaced underneath the pointer,
     // and the value on its way back from the host would restart the drag.
@@ -2927,6 +3230,31 @@ import { createBubbleReveal } from './bubble-reveal.js'
     const maskBox = checkbox(l2d.touchMask !== false, value => save({ live2d: { touchMask: value } }))
     maskBox.checked = l2d.touchMask !== false
     push(row(t('touchMask'), maskBox, t('touchMaskNote')))
+    // Outfit switches for this rig's own items (Clothes3 / key10 / Clothes1): each keeps
+    // its item on in every pose while enabled; models without the parameter ignore them.
+    section('model', t('outfitSwitches'))
+    const chestBox = checkbox(l2d.chestClothes !== false, value => save({ live2d: { chestClothes: value } }))
+    chestBox.checked = l2d.chestClothes !== false
+    push(row(t('chestClothes'), chestBox, t('chestClothesNote')))
+    const basinBox = checkbox(l2d.steelBasin === true, value => save({ live2d: { steelBasin: value } }))
+    basinBox.checked = l2d.steelBasin === true
+    push(row(t('steelBasin'), basinBox, t('steelBasinNote')))
+    const skirtBox = checkbox(l2d.longSkirt === true, value => save({ live2d: { longSkirt: value } }))
+    skirtBox.checked = l2d.longSkirt === true
+    push(row(t('longSkirt'), skirtBox, t('longSkirtNote')))
+    // Body type as a three-way segmented switch (Clothes2 = 0 / 0.4 / 1).
+    const bodyTypeOption = (value, labelKey) => {
+      const selected = (l2d.bodyType || 'default') === value
+      const button = el('button', {
+        type: 'button', class: selected ? 'primary' : '', text: t(labelKey),
+        onclick: () => { if (!selected) save({ live2d: { bodyType: value } }) },
+      })
+      button.setAttribute('aria-pressed', String(selected))
+      return button
+    }
+    push(row(t('bodyType'), el('div', { class: 'btns', style: 'margin:0' }, [
+      bodyTypeOption('default', 'bodyDefault'), bodyTypeOption('type1', 'bodyType1'), bodyTypeOption('type2', 'bodyType2'),
+    ])))
 
     // Physics
     const physics = cfg.physics || {}
@@ -2946,6 +3274,9 @@ import { createBubbleReveal } from './bubble-reveal.js'
     const holdBox = checkbox(voice.enabled !== false, value => save({ voice: { enabled: value } }))
     holdBox.checked = voice.enabled !== false
     push(row(t('voiceEnabled'), holdBox))
+    const cancelOnClickBox = checkbox(cancelOnClickEnabled(voice), value => save({ voice: { cancelOnClick: value } }))
+    cancelOnClickBox.checked = cancelOnClickEnabled(voice)
+    push(row(t('voiceCancelOnClick'), cancelOnClickBox, t('voiceCancelOnClickNote')))
     const chosenTarget = voice.target || ''
     const webSelectionTarget = '@web-selected'
     const targetId = `setting-${++idCounter}`
@@ -2971,6 +3302,45 @@ import { createBubbleReveal } from './bubble-reveal.js'
     targetSelect.disabled = true
     push(el('div', { class: 'row' }, [el('label', { for: targetId, text: t('voiceTarget') }), targetSelect]))
     push(el('p', { id: `${targetId}-hint`, class: 'note', text: t('voiceTargetNote') }))
+    // "思考中...." appearance, folded away until asked for. The group header carries the
+    // on/off switch so toggling never needs expanding; expanding is only about looks.
+    // Sliders save on release, which re-renders the panel — `thinkingSettingsOpen`
+    // (declared with the tabs) keeps the group open across that rebuild.
+    const thinkingCfg = voice.thinking || {}
+    const thinkingBodyId = 'thinking-settings-body'
+    const thinkingToggle = el('button', {
+      type: 'button', class: 'collapse-toggle',
+      'aria-expanded': thinkingSettingsOpen ? 'true' : 'false', 'aria-controls': thinkingBodyId,
+      text: t('thinkingSettings'),
+    })
+    const thinkingBox = checkbox(voice.showThinking !== false, value => save({ voice: { showThinking: value } }))
+    thinkingBox.checked = voice.showThinking !== false
+    thinkingBox.setAttribute('aria-label', t('voiceShowThinking'))
+    thinkingBox.title = t('voiceShowThinking')
+    const thinkingRows = [
+      el('p', { class: 'note', text: t('voiceShowThinkingNote') }),
+      row(t('thinkingText'), textField(thinkingCfg.text, value => save({ voice: { thinking: { text: value } } }), t('thinking')), t('thinkingTextNote')),
+      row(t('permissionText'), textField(thinkingCfg.permissionText, value => save({ voice: { thinking: { permissionText: value } } }), t('permission')), t('permissionTextNote')),
+      row(t('bubbleAnchor'), range(thinkingCfg.anchor ?? 0.42, -0.5, 1.5, 0.01, value => save({ voice: { thinking: { anchor: value } } })), t('bubbleAnchorNote')),
+      row(t('bubbleOffsetX'), range(thinkingCfg.offsetX ?? 0, -400, 400, 1, value => save({ voice: { thinking: { offsetX: value } } }))),
+      row(t('thinkingOffsetY'), range(thinkingCfg.offsetY ?? 0, -400, 400, 1, value => save({ voice: { thinking: { offsetY: value } } }))),
+      row(t('thinkingFontSize'), range(thinkingCfg.fontSize ?? 0, 0, 64, 0.5, value => save({ voice: { thinking: { fontSize: value } } })), t('thinkingFontSizeNote')),
+      row(t('bubbleFont'), select(fonts, thinkingCfg.fontFamily || '', value => save({ voice: { thinking: { fontFamily: value } } }))),
+      row(t('bubbleColor'), textField(thinkingCfg.color, value => save({ voice: { thinking: { color: value } } }), '#1c2333')),
+      row(t('thinkingOutline'), range(thinkingCfg.outlineWidth ?? 3, 0, 12, 0.5, value => save({ voice: { thinking: { outlineWidth: value } } })), t('thinkingOutlineNote')),
+      row(t('thinkingOutlineColor'), textField(thinkingCfg.outlineColor, value => save({ voice: { thinking: { outlineColor: value } } }), '#ffffff'), t('thinkingOutlineColorNote')),
+    ]
+    const thinkingBody = el('fieldset', {
+      id: thinkingBodyId, class: thinkingSettingsOpen ? 'collapse-body' : 'collapse-body hidden',
+      disabled: voice.showThinking === false,
+    }, thinkingRows)
+    thinkingToggle.addEventListener('click', () => {
+      thinkingSettingsOpen = !thinkingSettingsOpen
+      thinkingToggle.setAttribute('aria-expanded', String(thinkingSettingsOpen))
+      thinkingBody.classList.toggle('hidden', !thinkingSettingsOpen)
+    })
+    push(el('div', { class: 'row collapse-head' }, [thinkingToggle, thinkingBox]))
+    push(thinkingBody)
     api('sessions', {}).then(result => {
       if (!panelOpen || !targetSelect.isConnected) return
       if (Array.isArray(result?.sessions)) showTargets(result.sessions, true)

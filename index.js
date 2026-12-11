@@ -17,7 +17,7 @@ import { manageAsrCredential, readAsrKey } from './lib/asr-credentials.js'
 import { manageTtsCredential, readTtsKey } from './lib/tts-credentials.js'
 import { matchWakeWord } from './lib/wake-word.js'
 import { createRestartRequest } from './lib/restart.js'
-import { createWebSelection, FOLLOW_WEB_SELECTION, legacyVoiceDestination, registerSelectionReports, submitToWebSelection, webVoiceDestination } from './lib/voice-routing.js'
+import { agentIsRunning, approvalSessionId, createApprovalTracker, createRunningTracker, createWebSelection, FOLLOW_WEB_SELECTION, hasPendingApproval, legacyVoiceDestination, registerSelectionReports, submitToWebSelection, webVoiceDestination } from './lib/voice-routing.js'
 
 export const name = 'fish-withu'
 export { Config }
@@ -55,6 +55,13 @@ export function apply(ctx, config) {
     starting: null,
     says: 0,
   }
+  // Which sessions are mid-turn, fed by the agent status events below. The pet only
+  // cares about the one voice is headed for, but tracking all of them keeps a switch
+  // of destination correct without waiting for the next status flip.
+  const runningTracker = createRunningTracker()
+  // Sessions blocked on a permission approval, counted per in-flight request.
+  const approvalTracker = createApprovalTracker()
+  let lastThinking = { active: false, sessionId: null, permission: false }
   const live2d = new Live2d(dataDir, { unzip: (source, destination) => runUnzip(runtime.executable, source, destination) })
 
   const recentLogs = []
@@ -89,11 +96,24 @@ export function apply(ctx, config) {
       voices: runtime.voices,
       live2d: live2d.info,
       pageReady: runtime.pageReady,
+      // Is the session speech is headed for mid-task right now? Reconnecting pages
+      // read it from here; connected ones also get the dedicated `thinking` event.
+      thinking: voiceThinking(),
       logs: recentLogs.slice(-20),
     },
   })
   const broadcast = (event, data) => runtime.server?.broadcast(event, data)
-  const broadcastState = () => broadcast('state', state())
+  const broadcastState = () => {
+    const current = state()
+    // A state broadcast already carries the thinking flag, so a later publish of the
+    // same value would only repeat it.
+    lastThinking = {
+      active: current.status.thinking?.active === true,
+      sessionId: current.status.thinking?.sessionId ?? null,
+      permission: current.status.thinking?.permission === true,
+    }
+    broadcast('state', current)
+  }
 
   // ---- settings -----------------------------------------------------------
 
@@ -480,16 +500,150 @@ export function apply(ctx, config) {
    * message. Creation order answers a different question — a session from another workspace is
    * created all the time, which is how speech kept landing in the wrong one.
    */
+  /**
+   * Whether the session speech is expected to go to is currently mid-task. The gate
+   * mirrors `previewVoiceDestination`: a destination only counts when press-and-hold
+   * sending or the wake word could actually deliver to it. Never throws — an
+   * unanswerable route simply means no indicator.
+   */
+  function voiceThinking() {
+    const inactive = { active: false, sessionId: null, permission: false }
+    try {
+      const voice = runtime.snapshot.voice || {}
+      if (voice.showThinking === false) return inactive
+      const wake = voice.wakeEnabled === true && Boolean(voice.wakePhrase?.trim())
+      const hold = voice.enabled !== false && voice.autoSubmit !== false
+      if (!hold && !wake) return inactive
+      const route = configuredVoiceRoute(voice)
+      let sessionId = null
+      let agent = null
+      if (route.agent) {
+        agent = route.agent
+        sessionId = String(agent.id ?? '') || null
+      } else if (route.web) {
+        sessionId = webVoiceDestination(route.selection, route.web)
+        if (sessionId) {
+          try { agent = ctx.get('agents')?.get?.(sessionId) ?? null } catch { agent = null }
+        }
+      }
+      if (!sessionId) return inactive
+      // A live Agent answers for itself; the tracker covers cold sessions and hosts
+      // whose Agent objects carry no readable status.
+      const fromAgent = agent ? agentIsRunning(agent) : null
+      const running = fromAgent === null ? runningTracker.isRunning(sessionId) : fromAgent
+      // Blocked on a permission approval outranks plain running: the indicator swaps
+      // its text for "!!申请权限!!" until the answer lands (and lights up even if a
+      // status read disagrees about `running`). The gateway's pending-remote-events
+      // registry is the authority — the GUI answerer sits in the approval waterfall
+      // ahead of any Host listener of ours, so the tracker alone can miss approvals
+      // the waterfall never shows us (which is why the poll below exists).
+      let gatewayPending = false
+      if (!approvalTracker.isPending(sessionId)) {
+        try { gatewayPending = hasPendingApproval(ctx.get('typertGateway')?.getPendingRemoteEvents?.(), sessionId) }
+        catch { gatewayPending = false }
+      }
+      const permission = gatewayPending || approvalTracker.isPending(sessionId)
+      return { active: permission || running, sessionId, permission }
+    } catch {
+      return inactive
+    }
+  }
+
+  /** Broadcast a changed thinking flag to connected pet pages (state carries it for new ones). */
+  function publishThinking() {
+    const next = voiceThinking()
+    if (next.active === lastThinking.active && next.sessionId === lastThinking.sessionId
+      && next.permission === lastThinking.permission) return next
+    lastThinking = { active: next.active, sessionId: next.sessionId, permission: next.permission }
+    broadcast('thinking', next)
+    return next
+  }
+
+  function noteRunning(sessionId, value) {
+    if (sessionId === undefined || sessionId === null || sessionId === '') return
+    runningTracker.note(String(sessionId), value)
+    publishThinking()
+  }
+
   const selections = selectionsByFiber.get(fiber) ?? { lastActiveId: '', web: createWebSelection() }
   if (fiber) selectionsByFiber.set(fiber, selections)
   try {
     ctx.on('agent/inbox/claimed', payload => {
       const id = String(payload?.agent?.id ?? '')
       if (id) selections.lastActiveId = id
+      publishThinking()
     })
   } catch { /* hosts without the agent event feed fall back to creation order */ }
 
   const webSelection = selections.web
+  // A reused selection outlives its fiber; rebind so reports reach this instance.
+  webSelection.onChange = () => publishThinking()
+
+  // Mid-task state for the "思考中...." indicator. `api-session/status` is unscoped and
+  // covers cold Web-selected sessions; `agent/status` carries the Agent itself as a
+  // second feed. Older hosts without either leave the tracker fed only by the Agent
+  // objects the destination lookup already reads.
+  try {
+    ctx.on('api-session/status', (sessionId, isRunning) => noteRunning(sessionId, isRunning))
+  } catch { /* no session status feed */ }
+  try {
+    ctx.on('api-session/removed', sessionId => {
+      runningTracker.forget(String(sessionId ?? ''))
+      approvalTracker.forget(String(sessionId ?? ''))
+      publishThinking()
+    })
+  } catch { /* no session status feed */ }
+  try {
+    ctx.on('agent/status', payload => {
+      noteRunning(payload?.agent?.id, payload?.status ?? payload?.agent)
+    })
+  } catch { /* no agent status feed */ }
+  try {
+    ctx.on('agent/disposed', payload => {
+      approvalTracker.forget(String(payload?.agent?.id ?? ''))
+      noteRunning(payload?.agent?.id, false)
+    })
+  } catch { /* no agent status feed */ }
+  // Permission approvals blocked on a human answer: while one is in flight for the
+  // speech-destination session the indicator swaps its text to "!!申请权限!!". This is
+  // a waterfall listener — it observes around `next()` and must never alter or delay
+  // the outcome, so every failure path still hands the request straight through.
+  try {
+    ctx.on('approval/request', async function (req, next) {
+      let sessionId = null
+      try {
+        sessionId = approvalSessionId(req, this)
+        if (sessionId) {
+          approvalTracker.note(sessionId, 1)
+          publishThinking()
+        }
+      } catch { /* observing must never break the approval itself */ }
+      try {
+        return await next()
+      } finally {
+        try {
+          if (sessionId) {
+            approvalTracker.note(sessionId, -1)
+            publishThinking()
+          }
+        } catch { /* observing must never break the approval itself */ }
+      }
+    })
+  } catch { /* hosts without the approval feed simply never swap the text */ }
+  // The waterfall listener above only sees approvals dispatched to Host answerers;
+  // GUI approvals are answered by a remote peer ahead of it in the chain, so they
+  // never reach us. Poll the gateway's pending registry instead and publish on
+  // change (publishThinking dedupes, so an idle second costs one gateway read).
+  try {
+    ctx.effect(() => {
+      const timer = setInterval(() => { try { publishThinking() } catch { /* poll again next tick */ } }, 1000)
+      timer.unref?.()
+      return () => clearInterval(timer)
+    }, 'fish-withu approval poll')
+  } catch { /* no effect lifecycle: the waterfall tracker alone remains */ }
+  try { runningTracker.syncAgents(rootAgents().roots) } catch { /* sync on first status event instead */ }
+  const initialThinking = voiceThinking()
+  lastThinking = { active: initialThinking.active, sessionId: initialThinking.sessionId, permission: initialThinking.permission }
   ctx.inject(['connection'], function registerFishSelection(child) {
     registerSelectionReports(child.connection, webSelection)
   })
@@ -594,7 +748,7 @@ export function apply(ctx, config) {
    * POST one WAV to an OpenAI-compatible transcription endpoint (`/v1/audio/transcriptions` shape:
    * multipart `file` + `model`, optional `language`) and return the text.
    */
-  async function transcribeHttp(wav, settings) {
+  async function transcribeHttp(wav, settings, signal) {
     const raw = String(settings.asrUrl || '').trim()
     if (!raw) throw new Error('语音识别接口地址为空')
     let endpoint
@@ -618,7 +772,8 @@ export function apply(ctx, config) {
       method: 'POST',
       headers,
       body: form,
-      signal: AbortSignal.timeout(60000),
+      // A tap-to-cancel abort from the page lands here too, not only the timeout.
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(60000)]) : AbortSignal.timeout(60000),
     })
     const payload = await response.json().catch(() => null)
     if (!response.ok) throw new Error(`语音识别接口返回 HTTP ${response.status}`)
@@ -628,25 +783,35 @@ export function apply(ctx, config) {
   }
 
   /** One WAV in, one transcript out: the Host's own speech service or the configured HTTP endpoint. */
-  async function recognise(wav, settings) {
-    if (settings.asrMode === 'http') return { text: await transcribeHttp(wav, settings), seconds: 0 }
+  async function recognise(wav, settings, signal) {
+    if (signal?.aborted) throw new Error('已取消')
+    if (settings.asrMode === 'http') return { text: await transcribeHttp(wav, settings, signal), seconds: 0 }
     const speech = ctx.get('speechToText')
     if (!speech) throw new Error('语音识别没有启用：在插件面板里启用 Voice Input，或把识别方式改成 HTTP 接口')
     const spec = speech.resolve({ audio: new Uint8Array(wav), language: settings.language || 'zh' })
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), 60000)
+    // The page's tap-to-cancel reaches the recogniser through the request signal.
+    const onAbort = () => controller.abort()
+    if (signal) {
+      if (signal.aborted) controller.abort()
+      else signal.addEventListener('abort', onAbort, { once: true })
+    }
     try {
       const transcript = await speech.transcribe(spec, controller.signal)
       return { text: String(transcript?.text ?? '').trim(), seconds: Number(transcript?.audioSeconds ?? 0) }
     } finally {
       clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
     }
   }
 
-  async function transcribeVoice(wav) {
+  async function transcribeVoice(wav, signal) {
     if (!Buffer.isBuffer(wav) || wav.length < 2048) throw new Error('录音太短，按住再说一次')
     const settings = runtime.snapshot.voice || {}
-    const { text, seconds } = await recognise(wav, settings)
+    const { text, seconds } = await recognise(wav, settings, signal)
+    // Cancelled while recognising: the transcript goes nowhere, least of all the conversation.
+    if (signal?.aborted) return { text: '', submitted: false, seconds, reason: '已取消', code: 'cancelled' }
     if (!text) return { text: '', submitted: false, seconds, reason: '没听清' }
     if (settings.autoSubmit === false) return { text, submitted: false, seconds, reason: '自动提交已关闭' }
     const sent = await submitTranscript(text)
@@ -654,12 +819,12 @@ export function apply(ctx, config) {
   }
 
   /** Recognise wake audio locally without submitting. The page applies the matching mode. */
-  async function transcribeOnly(wav) {
+  async function transcribeOnly(wav, signal) {
     if (!Buffer.isBuffer(wav) || wav.length < 2048) return { text: '' }
     try {
       const voice = runtime.snapshot.voice || {}
       const phrase = String(voice.wakePhrase ?? '').trim()
-      const { text } = await recognise(wav, { ...voice, asrMode: 'dsh' })
+      const { text } = await recognise(wav, { ...voice, asrMode: 'dsh' }, signal)
       return { text, match: matchWakeWord(text, phrase, voice.wakePinyin === true) }
     } catch {
       return { text: '' }
@@ -736,6 +901,8 @@ export function apply(ctx, config) {
     clear,
     /** Current configuration plus window/voice/page state. */
     status: () => state(),
+    /** Whether the speech-destination session is mid-task or blocked on an approval (`{ active, sessionId, permission }`). */
+    thinking: () => voiceThinking(),
     /** Start the pet window if it is not running. */
     start,
     show: () => { runtime.helper?.send({ t: 'show' }) },

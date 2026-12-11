@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import test from 'node:test'
 import vm from 'node:vm'
-import { createWebSelection, legacyVoiceDestination, registerSelectionReports, submitToWebSelection, webVoiceDestination, WEB_SELECTION_UNAVAILABLE } from '../lib/voice-routing.js'
+import { agentIsRunning, approvalSessionId, createApprovalTracker, createRunningTracker, createWebSelection, hasPendingApproval, legacyVoiceDestination, normalizeRunning, registerSelectionReports, submitToWebSelection, webVoiceDestination, WEB_SELECTION_UNAVAILABLE } from '../lib/voice-routing.js'
 
 const time = Date.now()
 
@@ -23,6 +23,103 @@ test('Web selection and the two legacy choices resolve independently', async () 
   assert.deepEqual(sent, [], 'preview never prompts or resumes an Agent')
   assert.deepEqual(await submitToWebSelection(selection, route, 'hello'), { ok: true })
   assert.deepEqual(sent, [['B', 'hello']]) // B need not have a live Agent or have processed a message.
+})
+
+test('Web selection changes announce themselves, and the handler can be rebound', () => {
+  const seen = []
+  const selection = createWebSelection(id => seen.push(id))
+  selection.report({ sessionId: 'A', selectedAt: time }, time)
+  selection.report({ sessionId: 'A', selectedAt: time + 1 }, time + 1) // same session: no announce
+  selection.report({ sessionId: 'B', selectedAt: time }, time + 1) // stale: no announce
+  selection.report({ sessionId: null, selectedAt: time + 2 }, time + 2)
+  assert.deepEqual(seen, ['A', null])
+  const rebound = []
+  selection.onChange = id => rebound.push(id)
+  selection.report({ sessionId: 'C', selectedAt: time + 3 }, time + 3)
+  assert.deepEqual(rebound, ['C'])
+  assert.deepEqual(seen, ['A', null], 'the replaced handler stays replaced')
+})
+
+test('running flags normalise from events and Agent shapes', () => {
+  assert.equal(normalizeRunning(true), true)
+  assert.equal(normalizeRunning('running'), true)
+  assert.equal(normalizeRunning('idle'), false)
+  assert.equal(normalizeRunning({ status: 'running' }), true)
+  assert.equal(normalizeRunning({ running: false }), false)
+  assert.equal(normalizeRunning('mystery'), null)
+  assert.equal(normalizeRunning(undefined), null)
+  assert.equal(agentIsRunning({ status: 'running' }), true)
+  assert.equal(agentIsRunning({ status: 'idle' }), false)
+  assert.equal(agentIsRunning({}), null)
+  assert.equal(agentIsRunning(null), null)
+})
+
+test('running tracker follows status flips, disposal and Agent sync', () => {
+  const tracker = createRunningTracker()
+  assert.equal(tracker.isRunning('A'), false)
+  tracker.note('A', true)
+  assert.equal(tracker.isRunning('A'), true)
+  tracker.note('A', 'idle')
+  assert.equal(tracker.isRunning('A'), false)
+  tracker.syncAgents([{ id: 'B', status: 'running' }, { agent: { id: 'C', status: 'idle' } }, { id: 'D' }])
+  assert.equal(tracker.isRunning('B'), true)
+  assert.equal(tracker.isRunning('C'), false)
+  assert.equal(tracker.isRunning('D'), false, 'an Agent that does not answer stays unknown, hence not running')
+  tracker.forget('B')
+  assert.equal(tracker.isRunning('B'), false)
+  tracker.note('', true)
+  tracker.note('E', 'mystery')
+  assert.equal(tracker.isRunning('E'), false)
+})
+
+test('approval requests give up their session id from every plausible home', () => {
+  assert.equal(approvalSessionId({ sessionId: 'A' }), 'A')
+  assert.equal(approvalSessionId({ agent: { id: 'B' } }), 'B')
+  assert.equal(approvalSessionId({ session: { id: 'C' } }), 'C')
+  assert.equal(approvalSessionId({ request: { sessionId: 'D' } }), 'D')
+  assert.equal(approvalSessionId({ request: { agent: { id: 'E' } } }), 'E')
+  assert.equal(approvalSessionId({}, { agent: { id: 'F' } }), 'F', 'falls back to the scoped listener context')
+  assert.equal(approvalSessionId('G'), 'G')
+  assert.equal(approvalSessionId({ sessionId: '' }), null)
+  assert.equal(approvalSessionId({}), null)
+  assert.equal(approvalSessionId(null), null)
+  assert.equal(approvalSessionId(undefined, undefined), null)
+})
+
+test('approval tracker counts concurrent requests per session', () => {
+  const tracker = createApprovalTracker()
+  assert.equal(tracker.isPending('A'), false)
+  tracker.note('A', 1)
+  tracker.note('A', 1)
+  assert.equal(tracker.isPending('A'), true)
+  tracker.note('A', -1)
+  assert.equal(tracker.isPending('A'), true, 'one answer still outstanding')
+  tracker.note('A', -1)
+  assert.equal(tracker.isPending('A'), false)
+  tracker.note('A', -1)
+  assert.equal(tracker.isPending('A'), false, 'never below zero')
+  tracker.note('B', 1)
+  tracker.forget('B')
+  assert.equal(tracker.isPending('B'), false)
+  tracker.note('', 1)
+  assert.equal(tracker.size, 0)
+})
+
+test('gateway pending events answer permission for the destination session only', () => {
+  const events = [
+    { event: 'approval/request', agentId: 'A' },
+    { event: 'user-questions/request', agentId: 'B' },
+    { event: 'approval/request', agentId: 'C' },
+  ]
+  assert.equal(hasPendingApproval(events, 'A'), true)
+  assert.equal(hasPendingApproval(events, 'B'), false, 'a user question is not a permission request')
+  assert.equal(hasPendingApproval(events, 'C'), true)
+  assert.equal(hasPendingApproval(events, 'missing'), false)
+  assert.equal(hasPendingApproval([], 'A'), false)
+  assert.equal(hasPendingApproval(undefined, 'A'), false)
+  assert.equal(hasPendingApproval(null, 'A'), false)
+  assert.equal(hasPendingApproval(events, ''), false)
+  assert.equal(hasPendingApproval([{ agentId: 'A' }], 'A'), false, 'event name must match')
 })
 
 test('invalid or old reports do not replace a newer Web choice; absence clears it', () => {

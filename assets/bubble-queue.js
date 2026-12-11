@@ -11,6 +11,11 @@ export function prepareSpeechBatch(batch, { preventInterrupt, busy }) {
   return { chunks, replace: batch.interrupt === true && !preventInterrupt }
 }
 
+/** Skipping one message drops all of its own segments; the messages queued behind it stay. */
+export function dropSpeechBatch(queue, batch) {
+  return queue.filter(chunk => chunk?.batch !== batch)
+}
+
 /** A message can preview its own next segment, never the next message in the queue. */
 export function nextSpeechSegment(current, next) {
   return current?.batch && current.batch === next?.batch ? next : null
