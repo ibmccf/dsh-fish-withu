@@ -1,6 +1,6 @@
 {
   "name": "dsh-fish-withu",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "private": true,
   "type": "module",
   "description": "Fish with U (鱼你一起) — a desktop pet for DeepSeek Harness: always on top, draggable, speech bubbles, push-to-talk, TTS, and optional Live2D.",
