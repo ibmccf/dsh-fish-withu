@@ -183,8 +183,32 @@ body.talking .pet-mouth-open { opacity: 1; animation: pet-talk 170ms ease-in-out
   box-shadow: 0 8px 22px var(--shadow);
   z-index: 5;
 }
+/* Close cross pinned to the menu's top-right corner. Shrinking the pet shrinks
+   the window until the menu fills it and has to scroll, leaving nowhere outside
+   to click the menu away — so the cross sticks to the top of the scrollport
+   (the negative bottom margin pulls the summary up beside it) instead of
+   scrolling away with the first row. The summary keeps clear of its corner. */
+#menu button.menu-close {
+  position: sticky;
+  top: 4px;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  margin: 0 0 -28px auto;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  background: var(--surface-soft);
+  color: var(--ink-soft);
+  font-size: 12px;
+  line-height: 1;
+  text-align: center;
+}
+#menu button.menu-close:hover, #menu button.menu-close:focus-visible { background: var(--line); color: var(--ink); }
 .menu-voice-summary {
-  padding: 5px 10px 7px;
+  padding: 5px 36px 7px 10px;
   margin-bottom: 3px;
   border-bottom: 1px solid var(--line);
 }
@@ -205,6 +229,77 @@ body.talking .pet-mouth-open { opacity: 1; animation: pet-talk 170ms ease-in-out
 #menu button:hover, #menu button:focus-visible { background: var(--surface-soft); outline: none; }
 #menu button:disabled { opacity: 0.45; cursor: default; }
 #menu button:disabled:hover, #menu button:disabled:focus-visible { background: transparent; }
+
+/* ---- bubble history ------------------------------------------------------- */
+#history {
+  position: absolute;
+  left: 50%;
+  top: 8px;
+  transform: translateX(-50%);
+  width: min(360px, calc(100% - 16px));
+  height: min(460px, calc(100% - 16px));
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  box-shadow: 0 12px 32px var(--shadow);
+  overflow: hidden;
+  z-index: 6;
+}
+.history-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--line);
+  font-weight: 600;
+}
+.history-head button {
+  padding: 3px 9px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--surface-soft);
+  color: var(--ink);
+  font: inherit;
+  cursor: pointer;
+}
+#history-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 4px 12px 10px;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.history-item { padding: 7px 2px; border-bottom: 1px solid var(--line); }
+.history-item:last-child { border-bottom: 0; }
+.history-time {
+  display: block;
+  margin-bottom: 2px;
+  font-size: 11px;
+  color: var(--ink-soft);
+  font-variant-numeric: tabular-nums;
+}
+.history-text { white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere; }
+.history-empty { height: 100%; display: grid; place-items: center; color: var(--ink-soft); }
+/* In its own window (bridge mode) the box is the window: the pet, bubble and menu stay
+   hidden, so the list simply fills the frame and follows the window's size. The native title
+   bar already names the window and closes it, so the in-page title row is dropped there; it
+   stays in the plain-browser fallback, which has no title bar of its own. */
+.history-view #pet-wrap, .history-view #bubble, .history-view #menu { display: none; }
+.history-view .history-head { display: none; }
+.history-view #history {
+  inset: 0;
+  left: 0;
+  top: 0;
+  width: auto;
+  height: auto;
+  transform: none;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
 
 /* ---- settings panel ----------------------------------------------------- */
 #panel {

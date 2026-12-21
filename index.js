@@ -13,11 +13,13 @@ import { ensureHelper, resolveDataDir, runUnzip, startHelper } from './lib/helpe
 import { Live2d } from './lib/live2d.js'
 import { createPetServer } from './lib/server.js'
 import { plainText, splitText, stripCues, stripMarkers } from './lib/text.js'
-import { manageAsrCredential, readAsrKey } from './lib/asr-credentials.js'
+import { DEEPSEEK_ASR_URL, QWEN_ASR_DEFAULT_MODEL, QWEN_ASR_URL, describeDeepseekAsrKey, manageAsrCredential, readAsrKey, resolveDeepseekAsrKey, resolveQwenAsrKey, transcriptFromChatPayload } from './lib/asr-credentials.js'
 import { manageTtsCredential, readTtsKey } from './lib/tts-credentials.js'
+import { minimaxAudio, sseJson } from './lib/minimax-stream.js'
 import { matchWakeWord } from './lib/wake-word.js'
 import { createRestartRequest } from './lib/restart.js'
 import { agentIsRunning, approvalSessionId, createApprovalTracker, createRunningTracker, createWebSelection, FOLLOW_WEB_SELECTION, hasPendingApproval, legacyVoiceDestination, registerSelectionReports, submitToWebSelection, webVoiceDestination } from './lib/voice-routing.js'
+import { isFillerOnlyTranscript } from './lib/voice-gate.js'
 
 export const name = 'fish-withu'
 export { Config }
@@ -305,7 +307,10 @@ export function apply(ctx, config) {
       if (emotion) chunk.emotion = emotion
       chunks.push(chunk)
     }
-    broadcast('say', { id, interrupt: options.interrupt === true, chunks })
+    // The bubble history lists messages, not bubble segments, so it gets the line before
+    // splitText cut it up: markers that only the voice uses are dropped, body cues kept for
+    // the page to strip. `text` is that whole line.
+    broadcast('say', { id, interrupt: options.interrupt === true, chunks, text: stripMarkers(clean) })
     return { id, chunks: chunks.length, dropped: pieces.length - kept.length, shown: chunks.length > 0 }
   }
 
@@ -329,7 +334,7 @@ export function apply(ctx, config) {
     : AbortSignal.timeout(30000)
   const httpVoice = async (body, signal) => {
     const tts = runtime.snapshot.tts
-    if (tts.mode === 'minimax') return minimaxSpeech(body.text, body.emotion, signal)
+    if (tts.mode === 'minimax') return minimaxSpeech(body.text, body.emotion, signal, body.stream === true)
     if (tts.mode === 'azure') throw new Error('Azure Speech synthesis is not wired up yet')
     if (tts.mode !== 'http' || !tts.url) throw new Error('HTTP voice is not configured')
     let url
@@ -388,33 +393,76 @@ export function apply(ctx, config) {
     return /^speech-2\.8/.test(model) ? mapped : mapped.replace(INTERJECTION_TAG, '')
   }
 
+  /** Flatten a MiniMax subtitle file into compact [word, beginMs, endMs] rows for the page. */
+  function subtitleWordList(parsed) {
+    const segments = Array.isArray(parsed) ? parsed : parsed?.subtitles ?? parsed?.segments ?? parsed?.data ?? []
+    const words = []
+    for (const segment of segments) {
+      const stamped = Array.isArray(segment?.timestamped_words) ? segment.timestamped_words : null
+      if (stamped) {
+        for (const word of stamped) {
+          if (word?.word) words.push([String(word.word), Math.round(Number(word.time_begin) || 0), Math.round(Number(word.time_end) || 0)])
+        }
+      } else if (segment?.text) {
+        words.push([String(segment.text), Math.round(Number(segment.time_begin) || 0), Math.round(Number(segment.time_end) || 0)])
+      }
+    }
+    return words.length && words.length <= 500 ? words : null
+  }
+
   /**
    * One MiniMax speech request. `emotion` is a per-line override (from `pet_say`); without it the
    * configured `tts.emotion` applies, and empty means the voice's own default tone.
    */
-  async function minimaxSpeech(text, emotion, signal) {
+  async function minimaxSpeech(text, emotion, signal, streamRequested) {
     const tts = runtime.snapshot.tts
     const key = await providerKey('minimax')
     const voice = tts.voice || 'female-shaonv'
     const endpoint = `https://api.minimaxi.com/v1/t2a_v2${tts.groupId ? `?GroupId=${encodeURIComponent(tts.groupId)}` : ''}`
     const model = !tts.model || tts.model === 'tts-1' ? 'speech-2.8-turbo' : tts.model
+    // The advanced controls are only offered (and only sent) for HD models.
+    const isHd = /-hd$/.test(model)
+    // The page sends what it is prepared to play, so the audio format always matches the player
+    // even if the page's copy of the settings is one state event behind.
+    const streaming = streamRequested === true
     const voiceSetting = { voice_id: voice, speed: Number(tts.rate) || 1, vol: 1, pitch: 0 }
     // MiniMax accepts happy / sad / angry / fearful / disgusted / surprised / calm (plus fluent and
     // whisper on the 2.6 series). Sending it for a voice that does not support it is rejected, so it
     // is only added when one is actually configured.
     const mood = String(emotion ?? tts.emotion ?? '').trim()
     if (mood) voiceSetting.emotion = mood
+    const body = {
+      model,
+      text: speakableText(text, model).slice(0, 2000),
+      stream: streaming,
+      language_boost: 'auto',
+      voice_setting: voiceSetting,
+      // Streaming accepts mp3 and pcm only; raw PCM lets the page play each chunk without decoding.
+      audio_setting: streaming
+        ? { sample_rate: 32000, format: 'pcm', channel: 1 }
+        : { sample_rate: 32000, bitrate: 128000, format: 'mp3', channel: 1 },
+    }
+    // Without this the final chunk repeats the complete audio on top of the streamed chunks.
+    if (streaming) body.stream_options = { exclude_aggregated_audio: true }
+    if (isHd) {
+      const pitch = Number(tts.pitch)
+      if (Number.isFinite(pitch)) voiceSetting.pitch = Math.max(-12, Math.min(12, Math.round(pitch)))
+      if (!streaming) {
+        const modify = {}
+        for (const [field, value] of [['pitch', tts.modifyPitch], ['intensity', tts.modifyIntensity], ['timbre', tts.modifyTimbre]]) {
+          const amount = Number(value)
+          if (Number.isFinite(amount) && amount !== 0) modify[field] = Math.max(-100, Math.min(100, Math.round(amount)))
+        }
+        if (Object.keys(modify).length) body.voice_modify = modify
+        if (tts.textNormQuality) body.text_normalization_mode = 'quality'
+        if (tts.subtitle) { body.subtitle_enable = true; body.subtitle_type = 'word' }
+      }
+    }
+    if (streaming) return minimaxStreamingSpeech(body, endpoint, key, signal)
     const response = await fetch(endpoint, {
       method: 'POST',
       headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
-      body: JSON.stringify({
-        model,
-        text: speakableText(text, model).slice(0, 2000),
-        stream: false,
-        language_boost: 'auto',
-        voice_setting: voiceSetting,
-        audio_setting: { sample_rate: 32000, bitrate: 128000, format: 'mp3', channel: 1 },
-      }),
+      body: JSON.stringify(body),
       signal: speechRequestSignal(signal),
     })
     const payload = await response.json().catch(() => null)
@@ -422,7 +470,105 @@ export function apply(ctx, config) {
     if (payload?.base_resp?.status_code) throw new Error(`MiniMax: ${payload.base_resp.status_msg || payload.base_resp.status_code}`)
     const hex = payload?.data?.audio
     if (!hex) throw new Error('MiniMax returned no audio')
-    return { __binary: Buffer.from(hex, 'hex'), contentType: 'audio/mpeg' }
+    // Word timestamps ride back in a header (compact enough for one bubble): the page uses
+    // them to stretch its reveal onto the real speech. Best-effort — the audio already exists.
+    let headers
+    if (isHd && tts.subtitle && payload?.subtitle_file) {
+      try {
+        const subtitleResponse = await fetch(payload.subtitle_file, { signal: speechRequestSignal(signal) })
+        if (subtitleResponse.ok) {
+          const words = subtitleWordList(await subtitleResponse.json().catch(() => null))
+          const encoded = words ? Buffer.from(JSON.stringify(words), 'utf8').toString('base64url') : ''
+          if (encoded && encoded.length <= 12000) headers = { 'x-subtitle-words': encoded }
+        }
+      } catch { /* subtitles are an enhancement, never a reason to drop the audio */ }
+    }
+    return { __binary: Buffer.from(hex, 'hex'), contentType: 'audio/mpeg', ...(headers ? { headers } : {}) }
+  }
+
+  /**
+   * Consume MiniMax's SSE voice stream and return an async iterable of PCM chunks. The upstream
+   * request starts immediately so HTTP and upstream errors surface as an error response before the
+   * page commits to audio; the body is only read as the caller iterates.
+   */
+  async function minimaxStreamingSpeech(body, endpoint, key, signal) {
+    const controller = new AbortController()
+    const forwardAbort = () => controller.abort()
+    if (signal) {
+      if (signal.aborted) controller.abort()
+      else signal.addEventListener('abort', forwardAbort, { once: true })
+    }
+    // A long utterance can keep generating for a while; only a silent upstream is cut off.
+    let idle = null
+    const armIdle = () => {
+      clearTimeout(idle)
+      idle = setTimeout(() => controller.abort(new Error('MiniMax stream timed out')), 30000)
+      idle.unref?.()
+    }
+    const cleanup = () => {
+      clearTimeout(idle)
+      idle = null
+      signal?.removeEventListener('abort', forwardAbort)
+    }
+    armIdle()
+    try {
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json', accept: 'text/event-stream' },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      })
+      if (!response.ok) throw new Error(`MiniMax returned HTTP ${response.status}`)
+      const type = String(response.headers.get('content-type') || '')
+      if (!/text\/event-stream/i.test(type)) {
+        // A deployment that ignores `stream` may still answer with one complete JSON clip.
+        const payload = await response.json().catch(() => null)
+        const code = payload?.base_resp?.status_code
+        if (code) throw new Error(`MiniMax: ${payload.base_resp.status_msg || code}`)
+        const hex = payload?.data?.audio
+        if (!hex) throw new Error('MiniMax returned no audio')
+        cleanup()
+        return { __binary: Buffer.from(hex, 'hex'), contentType: 'audio/pcm', headers: { 'x-audio-sample-rate': '32000' } }
+      }
+      if (!response.body) throw new Error('MiniMax returned no audio stream')
+      clearTimeout(idle)
+      idle = null
+      // Idle time only counts while waiting for upstream bytes, never while the page is paused
+      // on backpressure (for example a prefetched next segment that has not started playing).
+      const rawBody = (async function* () {
+        const reader = response.body.getReader()
+        try {
+          for (;;) {
+            armIdle()
+            const { value, done } = await reader.read()
+            clearTimeout(idle)
+            idle = null
+            if (done) return
+            yield value
+          }
+        } finally {
+          clearTimeout(idle)
+          idle = null
+          try { await reader.cancel() } catch { /* already closed */ }
+        }
+      })()
+      const events = sseJson(rawBody)
+      async function* audio() {
+        try {
+          for await (const chunk of minimaxAudio(events)) yield chunk
+        } finally {
+          cleanup()
+        }
+      }
+      return {
+        __stream: audio(),
+        contentType: 'audio/pcm',
+        headers: { 'x-audio-sample-rate': '32000', 'x-audio-channels': '1' },
+      }
+    } catch (error) {
+      cleanup()
+      throw error
+    }
   }
   const ttsCredential = body => manageTtsCredential(ctx.get('credentials'), body)
 
@@ -768,6 +914,67 @@ export function apply(ctx, config) {
     const envName = String(settings.asrApiKeyEnv || '').trim()
     const key = envName ? process.env[envName] : await readAsrKey(ctx.get('credentials'))
     if (key) headers.authorization = `Bearer ${key}`
+    return postTranscription(endpoint, form, headers, signal)
+  }
+
+  /**
+   * The built-in DSH cloud preset: DeepSeek's official ASR endpoint (`/v1/tools/asr`), which takes
+   * only the audio file — no model name and no language field. The key is resolved per call from
+   * DSH's own `DEEPSEEK_API_KEY` credential reference, so this mode needs no address, model or key
+   * typed into the settings panel.
+   */
+  async function transcribeDeepseek(wav, signal) {
+    const resolved = await resolveDeepseekAsrKey(ctx.get('credentials'))
+    if (!resolved?.key) {
+      throw new Error('没有可用的 DeepSeek 识别密钥：在 DSH 设置中配置 DEEPSEEK_API_KEY 环境变量')
+    }
+    const form = new FormData()
+    form.append('file', new Blob([wav], { type: 'audio/wav' }), 'speech.wav')
+    return postTranscription(new URL(DEEPSEEK_ASR_URL), form, { authorization: `Bearer ${resolved.key}` }, signal)
+  }
+
+  /**
+   * The built-in Qwen preset. The gateway's ASR models are reached through the chat-completions
+   * shape rather than a multipart transcription route: the WAV travels as a base64 `input_audio`
+   * data URI in the user message, and the transcript comes back as the assistant message content.
+   * The key is resolved per call (named env var, the saved credential record, then DSH's
+   * `DASHSCOPE_API_KEY` reference); the endpoint itself is fixed by the preset.
+   */
+  async function transcribeQwen(wav, settings, signal) {
+    const resolved = await resolveQwenAsrKey(ctx.get('credentials'), settings.asrApiKeyEnv)
+    if (!resolved?.key) {
+      throw new Error('没有可用的千问 ASR 密钥：在设置里保存密钥，或配置 DASHSCOPE_API_KEY 环境变量')
+    }
+    const model = String(settings.qwenAsrModel || '').trim() || QWEN_ASR_DEFAULT_MODEL
+    const payload = {
+      model,
+      stream: false,
+      messages: [{
+        role: 'user',
+        content: [{
+          type: 'input_audio',
+          input_audio: { data: `data:audio/wav;base64,${Buffer.from(wav).toString('base64')}` },
+        }],
+      }],
+    }
+    const response = await fetch(new URL(QWEN_ASR_URL), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${resolved.key}` },
+      body: JSON.stringify(payload),
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(60000)]) : AbortSignal.timeout(60000),
+    })
+    const result = await response.json().catch(() => null)
+    if (!response.ok) {
+      const detail = String(result?.error?.message || '').trim().slice(0, 120)
+      throw new Error(detail ? `千问 ASR 接口返回 HTTP ${response.status}：${detail}` : `千问 ASR 接口返回 HTTP ${response.status}`)
+    }
+    const text = transcriptFromChatPayload(result)
+    if (!text) throw new Error('千问 ASR 接口没有返回文字')
+    return text
+  }
+
+  /** POST one transcription form and return the text both endpoint shapes share (`text`/`result`). */
+  async function postTranscription(endpoint, form, headers, signal) {
     const response = await fetch(endpoint, {
       method: 'POST',
       headers,
@@ -782,9 +989,11 @@ export function apply(ctx, config) {
     return text
   }
 
-  /** One WAV in, one transcript out: the Host's own speech service or the configured HTTP endpoint. */
+  /** One WAV in, one transcript out: the Host's own speech service, the built-in DeepSeek preset, or the configured HTTP endpoint. */
   async function recognise(wav, settings, signal) {
     if (signal?.aborted) throw new Error('已取消')
+    if (settings.asrMode === 'deepseek') return { text: await transcribeDeepseek(wav, signal), seconds: 0 }
+    if (settings.asrMode === 'qwen') return { text: await transcribeQwen(wav, settings, signal), seconds: 0 }
     if (settings.asrMode === 'http') return { text: await transcribeHttp(wav, settings, signal), seconds: 0 }
     const speech = ctx.get('speechToText')
     if (!speech) throw new Error('语音识别没有启用：在插件面板里启用 Voice Input，或把识别方式改成 HTTP 接口')
@@ -813,6 +1022,8 @@ export function apply(ctx, config) {
     // Cancelled while recognising: the transcript goes nowhere, least of all the conversation.
     if (signal?.aborted) return { text: '', submitted: false, seconds, reason: '已取消', code: 'cancelled' }
     if (!text) return { text: '', submitted: false, seconds, reason: '没听清' }
+    // A click or cough in silence comes back as a lone filler syllable; never send that on.
+    if (isFillerOnlyTranscript(text)) return { text: '', submitted: false, seconds, reason: '没听清', code: 'filler' }
     if (settings.autoSubmit === false) return { text, submitted: false, seconds, reason: '自动提交已关闭' }
     const sent = await submitTranscript(text)
     return { text, submitted: sent.ok, seconds, reason: sent.reason || '', code: sent.code }
@@ -835,6 +1046,7 @@ export function apply(ctx, config) {
   async function submitText(body) {
     const text = String(body?.text ?? '').trim()
     if (!text) return { submitted: false, reason: '没有内容' }
+    if (isFillerOnlyTranscript(text)) return { submitted: false, reason: '没听清', code: 'filler' }
     const sent = await submitTranscript(text)
     return { submitted: sent.ok, reason: sent.reason || '', code: sent.code }
   }
@@ -842,6 +1054,7 @@ export function apply(ctx, config) {
   const handlers = {
     'tts-credential': ttsCredential,
     'asr-credential': body => manageAsrCredential(ctx.get('credentials'), body),
+    'asr-deepseek-status': () => describeDeepseekAsrKey(ctx.get('credentials')),
     state: () => state(),
     hello: body => { runtime.pageReady = true; log('info', `pet page connected (webgl=${body.webgl === true} viewport=${body.viewport ?? '?'})`); return { ok: true } },
     say: body => say(body.text, { interrupt: body.interrupt === true }),

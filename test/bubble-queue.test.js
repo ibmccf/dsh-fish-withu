@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { dropSpeechBatch, isBubbleLeadWindow, nextSpeechSegment, prepareSpeechBatch } from '../assets/bubble-queue.js'
+import { dropSpeechBatch, isBubbleLeadWindow, isSpeechOverrun, nextSpeechSegment, prepareSpeechBatch } from '../assets/bubble-queue.js'
 
 const first = { text: 'A' }
 const next = { text: 'B' }
@@ -61,4 +61,23 @@ test('preview only in the requested audio window, after the old text is readable
   assert.equal(isBubbleLeadWindow(2, 0.7, 0.1, false), false)
   assert.equal(isBubbleLeadWindow(0.5, NaN, 2, true), false)
   assert.equal(isBubbleLeadWindow(0.5, Infinity, 2, true), false)
+})
+
+test('speech is cut only after the grace period past the finished text', () => {
+  const graceMs = 5000
+  // Nothing finished, nothing to cut.
+  assert.equal(isSpeechOverrun({ doneAt: 0, speechStartedAt: 0, now: 99999, graceMs }), false)
+  assert.equal(isSpeechOverrun({ doneAt: null, speechStartedAt: 1000, now: 99999, graceMs }), false)
+  // Speech started before the text finished: the clock runs from the finished text.
+  assert.equal(isSpeechOverrun({ doneAt: 2000, speechStartedAt: 1000, now: 6999, graceMs }), false)
+  assert.equal(isSpeechOverrun({ doneAt: 2000, speechStartedAt: 1000, now: 7000, graceMs }), true)
+  // Speech that only starts after the text finished gets its own full grace of playing time.
+  assert.equal(isSpeechOverrun({ doneAt: 2000, speechStartedAt: 6000, now: 9000, graceMs }), false)
+  assert.equal(isSpeechOverrun({ doneAt: 2000, speechStartedAt: 6000, now: 11000, graceMs }), true)
+  // Speech that never starts is still cut once the post-text grace expires.
+  assert.equal(isSpeechOverrun({ doneAt: 2000, speechStartedAt: 0, now: 6999, graceMs }), false)
+  assert.equal(isSpeechOverrun({ doneAt: 2000, speechStartedAt: null, now: 7000, graceMs }), true)
+  // Zero grace cuts as soon as both clocks have started.
+  assert.equal(isSpeechOverrun({ doneAt: 2000, speechStartedAt: 3000, now: 3000, graceMs: 0 }), true)
+  assert.equal(isSpeechOverrun({ doneAt: 2000, speechStartedAt: 3000, now: 2999, graceMs: 0 }), false)
 })

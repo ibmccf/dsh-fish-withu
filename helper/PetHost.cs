@@ -133,6 +133,9 @@ namespace DshDesktopPet
         [DllImport("user32.dll")]
         internal static extern int SetWindowRgn(IntPtr hWnd, IntPtr hRgn, bool redraw);
 
+        [DllImport("gdi32.dll")]
+        internal static extern bool DeleteObject(IntPtr handle);
+
         [DllImport("user32.dll")]
         internal static extern bool InvalidateRect(IntPtr hWnd, IntPtr rect, bool erase);
     }
@@ -379,7 +382,9 @@ namespace DshDesktopPet
 
     public sealed class PetWindow : Window
     {
-        private static readonly JavaScriptSerializer Serializer = new JavaScriptSerializer();
+        // The default 100KB cap would silently drop a long bubble-history snapshot relayed
+        // between the pet page and the history window; the list is session-bounded anyway.
+        private static readonly JavaScriptSerializer Serializer = new JavaScriptSerializer { MaxJsonLength = 16 * 1024 * 1024 };
         private static readonly object OutputLock = new object();
         private static readonly Stream StandardOutput = Console.OpenStandardOutput();
         private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false);
@@ -416,8 +421,13 @@ namespace DshDesktopPet
         private int _touchLastY;
         private int _touchOffsetX;
         private int _touchOffsetY;
-        // The window region keeps touch input out of the transparent area: Windows only honours the
-        // per-pixel alpha for the mouse. Built from a coarse alpha mask sampled by the page.
+        // Only the owned input window may have a region. WebView2 always renders the full frame.
+        private Window _input;
+        private IntPtr _inputHandle;
+        private bool _inputActive;
+        private bool _hasDom;
+        private bool _routingPending;
+        private TouchDevice _finger;
         private string _maskCells;
         private int _maskCols;
         private int _maskRows;
@@ -463,6 +473,8 @@ namespace DshDesktopPet
         private Window _settingsWindow;
         private WebView2 _settingsWeb;
         private bool _settingsSpeech;
+        private Window _historyWindow;
+        private WebView2 _historyWeb;
 
         private async void OpenSettings()
         {
@@ -521,6 +533,47 @@ namespace DshDesktopPet
             catch (Exception ex) { if (_settingsWindow == window) { MessageBox.Show(window, ex.Message, "鱼你一起 · 设置"); window.Close(); } }
         }
 
+        // The bubble history gets its own small window (like settings) instead of covering
+        // the pet: the pet page owns the list, so this window only displays what the host
+        // relays to it — a full snapshot on request, then one entry at a time as she speaks.
+        private async void OpenHistory()
+        {
+            if (_historyWindow != null) { _historyWindow.Activate(); return; }
+            var view = new WebView2();
+            var window = new Window { Title = "鱼你一起 · 气泡历史记录", Width = 420, Height = 540, Content = view, Owner = this, WindowStartupLocation = WindowStartupLocation.CenterScreen };
+            _historyWindow = window;
+            _historyWeb = view;
+            window.Closed += delegate
+            {
+                _historyWindow = null;
+                _historyWeb = null;
+                view.Dispose();
+            };
+            window.Show();
+            try
+            {
+                await view.EnsureCoreWebView2Async(_web.CoreWebView2.Environment);
+                if (_historyWindow != window) return;
+                view.CoreWebView2.NewWindowRequested += delegate(object sender, CoreWebView2NewWindowRequestedEventArgs args) { args.Handled = true; };
+                string address = _options.Url + "&view=history";
+                view.CoreWebView2.NavigationStarting += delegate(object sender, CoreWebView2NavigationStartingEventArgs args) { args.Cancel = args.Uri != address; };
+                view.CoreWebView2.WebMessageReceived += delegate(object sender, CoreWebView2WebMessageReceivedEventArgs args) {
+                    if (args.Source != address) return;
+                    var message = Parse(args.TryGetWebMessageAsString());
+                    if (message == null) return;
+                    switch (GetString(message, "t")) {
+                        case "close-history": window.Close(); break;
+                        case "history-request": PostToPage(new Dictionary<string, object> { { "t", "history-request" } }); break;
+                        case "host-info":
+                            if (view.CoreWebView2 != null) view.CoreWebView2.PostWebMessageAsJson(Serializer.Serialize(HostInfo()));
+                            break;
+                    }
+                };
+                view.CoreWebView2.Navigate(address);
+            }
+            catch (Exception ex) { if (_historyWindow == window) { MessageBox.Show(window, ex.Message, "鱼你一起 · 历史记录"); window.Close(); } }
+        }
+
         public PetWindow(Options options)
         {
             _options = options;
@@ -574,6 +627,9 @@ namespace DshDesktopPet
             SourceInitialized += OnSourceInitialized;
             Loaded += OnLoaded;
             Closed += OnClosed;
+            IsVisibleChanged += delegate { UpdateInput(); };
+            LocationChanged += delegate { AlignInput(); };
+            SizeChanged += delegate { AlignInput(); };
         }
 
         // ---- lifecycle ---------------------------------------------------------
@@ -588,6 +644,7 @@ namespace DshDesktopPet
             _revealed = true;
             _revealTimer.Stop();
             Opacity = 1;
+            UpdateInput();
         }
 
         /// <summary>
@@ -880,7 +937,7 @@ namespace DshDesktopPet
             int style = Native.GetWindowLong(_hwnd, Native.GWL_EXSTYLE) | Native.WS_EX_TOOLWINDOW;
             if (!_interactive) style |= Native.WS_EX_NOACTIVATE;
             else style &= ~Native.WS_EX_NOACTIVATE;
-            if (_clickThrough) style |= Native.WS_EX_TRANSPARENT;
+            if (_clickThrough || _inputActive) style |= Native.WS_EX_TRANSPARENT;
             else style &= ~Native.WS_EX_TRANSPARENT;
             Native.SetWindowLong(_hwnd, Native.GWL_EXSTYLE, style);
         }
@@ -896,6 +953,107 @@ namespace DshDesktopPet
             ApplyExtendedStyles();
         }
 
+        private void BuildInput()
+        {
+            _input = new Window {
+                Owner = this, Title = "Fish with U Input", WindowStyle = WindowStyle.None,
+                AllowsTransparency = true, Background = _hitBrush, ShowActivated = false,
+                ShowInTaskbar = false, ResizeMode = ResizeMode.NoResize, Topmost = _topmost,
+                Left = Left, Top = Top, Width = ActualWidth, Height = ActualHeight
+            };
+            _inputHandle = new WindowInteropHelper(_input).EnsureHandle();
+            int style = Native.GetWindowLong(_inputHandle, Native.GWL_EXSTYLE);
+            Native.SetWindowLong(_inputHandle, Native.GWL_EXSTYLE, style | Native.WS_EX_NOACTIVATE | Native.WS_EX_TOOLWINDOW);
+            _input.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e) {
+                if (_finger == null) InputEvent("pointerdown", e.GetPosition(_input), 0);
+            };
+            _input.MouseMove += delegate(object s, MouseEventArgs e) {
+                if (_finger == null && e.LeftButton == MouseButtonState.Pressed) InputEvent("pointermove", e.GetPosition(_input), 0);
+            };
+            _input.MouseRightButtonUp += delegate(object s, MouseButtonEventArgs e) {
+                e.Handled = true;
+                if (_finger != null || !_inputActive) return;
+                Point p = e.GetPosition(_input);
+                Dispatcher.BeginInvoke((Action)delegate {
+                    if (_closed || !_inputActive || !IsVisible) return;
+                    PostToPage(new Dictionary<string, object> { { "t", "pet-input" },
+                        { "kind", "contextmenu" }, { "x", p.X }, { "y", p.Y } });
+                });
+            };
+            _input.TouchDown += delegate(object s, TouchEventArgs e) {
+                e.Handled = true;
+                if (_finger == null) {
+                    if (!e.TouchDevice.Capture(_input)) return;
+                    _finger = e.TouchDevice;
+                }
+                InputEvent("pointerdown", e.GetTouchPoint(_input).Position, e.TouchDevice.Id + 1);
+            };
+            _input.TouchMove += delegate(object s, TouchEventArgs e) {
+                e.Handled = true;
+                if (_finger == e.TouchDevice) InputEvent("pointermove", e.GetTouchPoint(_input).Position, _finger.Id + 1);
+            };
+            _input.TouchUp += delegate(object s, TouchEventArgs e) {
+                e.Handled = true;
+                if (_finger != e.TouchDevice) return;
+                InputEvent("pointerup", e.GetTouchPoint(_input).Position, _finger.Id + 1);
+                _finger = null;
+                e.TouchDevice.Capture(null);
+            };
+            _input.LostTouchCapture += delegate(object s, TouchEventArgs e) {
+                if (_finger != e.TouchDevice) return;
+                InputEvent("pointercancel", new Point(), _finger.Id + 1);
+                _finger = null;
+            };
+        }
+
+        private void InputEvent(string kind, Point p, int id)
+        {
+            Point screen = _input.PointToScreen(p);
+            double scale = DpiScale();
+            PostToPage(new Dictionary<string, object> {
+                { "t", "pet-input" }, { "kind", kind }, { "id", id }, { "x", p.X }, { "y", p.Y },
+                { "sx", screen.X / scale }, { "sy", screen.Y / scale }
+            });
+        }
+
+        private void AlignInput()
+        {
+            Native.RECT rect;
+            if (_closed || _input == null || !_input.IsVisible || !Native.GetWindowRect(_hwnd, out rect)) return;
+            Native.SetWindowPos(_inputHandle, IntPtr.Zero, rect.Left, rect.Top, rect.Right - rect.Left,
+                rect.Bottom - rect.Top, Native.SWP_NOACTIVATE | Native.SWP_NOZORDER);
+        }
+
+        // DOM controls need real WebView2 input, including wheel, focus and text entry.
+        private void UpdateInput()
+        {
+            if (_closed || _input == null || _routingPending) return;
+            // Leave the WebView2 callback before changing native input routing.
+            _routingPending = true;
+            Dispatcher.BeginInvoke((Action)delegate {
+                _routingPending = false;
+                if (!_closed) RouteInput();
+            });
+        }
+
+        private void RouteInput()
+        {
+            bool visible = _revealed && IsVisible && _touchMaskOn && _regionSignature != null && !_clickThrough;
+            bool active = visible && !_interactive && !_hasDom;
+            if (active == _inputActive && visible == _input.IsVisible) return;
+            _inputActive = active;
+            // Keep the owned window mapped across menu opens; only the two layered HWNDs
+            // swap hit testing. Leave Chromium's child window styles alone.
+            int style = Native.GetWindowLong(_inputHandle, Native.GWL_EXSTYLE);
+            Native.SetWindowLong(_inputHandle, Native.GWL_EXSTYLE, active
+                ? style & ~Native.WS_EX_TRANSPARENT : style | Native.WS_EX_TRANSPARENT);
+            ApplyExtendedStyles();
+            if (visible && !_input.IsVisible) {
+                _input.Show();
+                AlignInput();
+            } else if (!visible && _input.IsVisible) _input.Hide();
+        }
+
         /// <summary>
         /// Rebuild the near-invisible opaque shapes that make the layered window
         /// hit-testable. Pixels outside every shape keep alpha 0 and pass input
@@ -904,6 +1062,10 @@ namespace DshDesktopPet
         private void SetHitRegions(IList<double[]> regions)
         {
             _hitRegions = regions;
+            _hasDom = false;
+            if (regions != null) foreach (double[] box in regions)
+                if (box.Length > 4 && box[4] < 0.5) _hasDom = true;
+            UpdateInput();
             _hitLayer.Children.Clear();
             if (regions == null) return;
             foreach (double[] region in regions)
@@ -925,18 +1087,14 @@ namespace DshDesktopPet
         }
 
         /// <summary>
-        /// Clip the window to the pixels she actually occupies. Windows only honours the per-pixel
-        /// alpha of a layered window for the mouse; touch and pen are routed by the window geometry,
-        /// so a finger on a transparent corner would otherwise be swallowed. The coarse mask comes
-        /// from the page (any non-zero alpha keeps a whole cell, so nothing visible is ever cut).
+        /// Only the input surface follows the sampled silhouette.
         /// </summary>
         private void ApplyWindowRegion(bool force = false)
         {
             if (_hwnd == IntPtr.Zero) return;
             if (!_touchMaskOn) return;   // the switch is off: no region, the window stays rectangular
-            // Rebuilding the region is not free: every rebuild has Windows repaint a layered window
-            // that hosts a WebView2 child, and that repaint is what showed up as white blocks. So a
-            // mask that did not change must not touch the region at all.
+            if (string.IsNullOrEmpty(_maskCells)) return;
+            if (_input == null) BuildInput();
             string signature = RegionSignature();
             if (!force && signature == _regionSignature) return;
             bool any = false;
@@ -970,47 +1128,22 @@ namespace DshDesktopPet
                         }
                     }
                 }
-                // The settings panel and the context menu are DOM, not canvas, so they are not in the mask.
-                if (_hitRegions != null)
-                {
-                    foreach (double[] box in _hitRegions)
-                    {
-                        if (box == null || box.Length < 4 || box[2] <= 0 || box[3] <= 0) continue;
-                        region.Union(new System.Drawing.Rectangle(
-                            (int)Math.Round(box[0] * scale), (int)Math.Round(box[1] * scale),
-                            (int)Math.Round(box[2] * scale), (int)Math.Round(box[3] * scale)));
-                        any = true;
-                    }
-                }
                 if (!any) return;   // nothing sampled yet: keep whatever region is in place
                 using (System.Drawing.Graphics graphics = System.Drawing.Graphics.FromHwnd(IntPtr.Zero))
                 {
                     IntPtr handle = region.GetHrgn(graphics);
                     if (handle == IntPtr.Zero) return;
-                    // redraw:false — the layered surface still holds the frame, so only the shape has
-                    // to change; letting Windows repaint the window is what painted the white cells.
-                    Native.SetWindowRgn(_hwnd, handle, RegionRedraw());
+                    if (Native.SetWindowRgn(_inputHandle, handle, true) == 0)
+                    {
+                        Native.DeleteObject(handle);
+                        return;
+                    }
                     _regionSignature = signature;
                 }
             }
-            // One explicit repaint instead of one per mask tick: the region below the layer needs the
-            // newly covered pixels, and the layer itself is refreshed by WPF on its next frame.
-            Native.SetWindowPos(_hwnd, IntPtr.Zero, 0, 0, 0, 0,
-                Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE | Native.SWP_FRAMECHANGED);
-            Native.InvalidateRect(_hwnd, IntPtr.Zero, false);
+            UpdateInput();
         }
 
-        /// <summary>Diagnostics: PET_REGION_REDRAW=1 restores the old "let Windows repaint" behaviour.</summary>
-        private static bool RegionRedraw()
-        {
-            return Environment.GetEnvironmentVariable("PET_REGION_REDRAW") == "1";
-        }
-
-        /// <summary>
-        /// The settings switch for the region clip. A region is window geometry, so the page cannot
-        /// remove it: switching it off has to drop the region here, and switching it back on applies
-        /// the mask that is already in hand.
-        /// </summary>
         private void SetTouchMask(bool enabled)
         {
             _touchMaskOn = enabled;
@@ -1022,8 +1155,8 @@ namespace DshDesktopPet
                 ApplyWindowRegion(true);
                 return;
             }
-            // IntPtr.Zero removes the window region, which restores the full rectangular window.
-            Native.SetWindowRgn(_hwnd, IntPtr.Zero, true);
+            _maskCells = null;
+            UpdateInput();
         }
 
         /// <summary>
@@ -1040,18 +1173,6 @@ namespace DshDesktopPet
                 .Append((int)Math.Round(_maskW * scale)).Append(',')
                 .Append((int)Math.Round(_maskH * scale)).Append('|');
             if (_maskCells != null) builder.Append(_maskCells);
-            if (_hitRegions != null)
-            {
-                foreach (double[] box in _hitRegions)
-                {
-                    if (box == null || box.Length < 4) continue;
-                    builder.Append(';')
-                        .Append((int)Math.Round(box[0] * scale)).Append(',')
-                        .Append((int)Math.Round(box[1] * scale)).Append(',')
-                        .Append((int)Math.Round(box[2] * scale)).Append(',')
-                        .Append((int)Math.Round(box[3] * scale));
-                }
-            }
             return builder.ToString();
         }
 
@@ -1397,7 +1518,8 @@ namespace DshDesktopPet
             // affects touch routing, never what is drawn.
             _maskCells = null;
             _regionSignature = null;
-            if (_touchMaskOn) Native.SetWindowRgn(_hwnd, IntPtr.Zero, false);
+            UpdateInput();
+            PostToPage(new Dictionary<string, object> { { "t", "mask-reset" } });
 
             Native.SetWindowPos(_hwnd, IntPtr.Zero, left, top, newWidth, newHeight,
                 Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
@@ -1463,6 +1585,7 @@ namespace DshDesktopPet
         private void SetInteractive(bool interactive)
         {
             _interactive = interactive;
+            UpdateInput();
             ApplyExtendedStyles();
             if (interactive && _hwnd != IntPtr.Zero)
             {
@@ -1474,6 +1597,13 @@ namespace DshDesktopPet
         private void SetClickThrough(bool enabled)
         {
             _clickThrough = enabled;
+            UpdateInput();
+            RefreshRouting();
+        }
+
+        private void RefreshRouting()
+        {
+            bool enabled = _clickThrough;
             if (_hwnd == IntPtr.Zero) return;
             ApplyExtendedStyles();
             Native.EnumChildWindows(_hwnd, delegate(IntPtr child, IntPtr param)
@@ -1488,6 +1618,7 @@ namespace DshDesktopPet
         {
             _topmost = topmost;
             Topmost = topmost;
+            if (_input != null) _input.Topmost = topmost;
         }
 
         // ---- speech (Windows SAPI) ---------------------------------------------
@@ -1677,6 +1808,12 @@ namespace DshDesktopPet
                     SetVoiceLevel(GetDouble(message, "v", 0));
                     break;
                 case "open-settings": OpenSettings(); break;
+                case "open-history": OpenHistory(); break;
+                case "history-data":
+                case "history-entry":
+                    if (_historyWeb != null && _historyWeb.CoreWebView2 != null)
+                        _historyWeb.CoreWebView2.PostWebMessageAsJson(Serializer.Serialize(message));
+                    break;
                 case "drag-start":
                     StartDrag(message);
                     break;

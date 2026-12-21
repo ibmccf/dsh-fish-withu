@@ -1,0 +1,92 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { createPetServer } from '../lib/server.js'
+
+test('a TTS stream is relayed as chunked audio with its headers', async () => {
+  async function* audio() {
+    yield Buffer.from([1, 2, 3, 4])
+    await new Promise(resolve => setTimeout(resolve, 15))
+    yield Buffer.from([5, 6])
+  }
+  const server = await createPetServer({
+    assetsDir: process.cwd(),
+    token: 't',
+    handlers: { tts: async () => ({ __stream: audio(), contentType: 'audio/pcm', headers: { 'x-audio-sample-rate': '32000' } }) },
+    log: () => {},
+  })
+  try {
+    const response = await fetch(`${server.url}api/tts?token=t`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text: 'hi' }),
+    })
+    assert.equal(response.status, 200)
+    assert.equal(response.headers.get('content-type'), 'audio/pcm')
+    assert.equal(response.headers.get('x-audio-sample-rate'), '32000')
+    assert.equal(response.headers.get('content-length'), null)
+    const bytes = Buffer.from(await response.arrayBuffer())
+    assert.deepEqual([...bytes], [1, 2, 3, 4, 5, 6])
+  } finally {
+    await server.close()
+  }
+})
+
+test('an upstream failure before the first chunk is reported as a JSON error', async () => {
+  async function* broken() { throw new Error('MiniMax: boom') }
+  const server = await createPetServer({
+    assetsDir: process.cwd(),
+    token: 't',
+    handlers: { tts: async () => ({ __stream: broken(), contentType: 'audio/pcm', headers: {} }) },
+    log: () => {},
+  })
+  try {
+    const response = await fetch(`${server.url}api/tts?token=t`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    })
+    assert.equal(response.status, 500)
+    assert.equal((await response.json()).error, 'MiniMax: boom')
+  } finally {
+    await server.close()
+  }
+})
+
+test('closing the page connection aborts the upstream TTS request', async () => {
+  let upstream
+  const server = await createPetServer({
+    assetsDir: process.cwd(),
+    token: 't',
+    handlers: {
+      tts: async (body, signal) => {
+        upstream = signal
+        return {
+          contentType: 'audio/pcm',
+          headers: {},
+          __stream: (async function* () {
+            yield Buffer.from([7])
+            await new Promise(resolve => setTimeout(resolve, 300))
+          })(),
+        }
+      },
+    },
+    log: () => {},
+  })
+  try {
+    const controller = new AbortController()
+    const response = await fetch(`${server.url}api/tts?token=t`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+      signal: controller.signal,
+    })
+    const reader = response.body.getReader()
+    const first = await reader.read()
+    assert.deepEqual([...first.value], [7])
+    controller.abort()
+    await new Promise(resolve => setTimeout(resolve, 100))
+    assert.equal(upstream.aborted, true)
+  } finally {
+    await server.close()
+  }
+})

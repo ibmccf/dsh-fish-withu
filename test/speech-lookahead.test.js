@@ -61,7 +61,7 @@ test('early bubbles type out complete characters and continue after playback han
   assert.deepEqual(bubble.frame(450), { text: null, due: [secondCue], pending: false })
 })
 
-test('split bubbles hide only their last Chinese comma or period without changing timing', () => {
+test('split bubbles hide only their last Chinese comma, period or semicolon without changing timing', () => {
   const reveal = (plain, hideTrailingPunctuation = true) => createBubbleReveal({
     model: { plain }, cues: [], started: 0, hideTrailingPunctuation,
     shownAt: (_model, elapsed) => Math.min([...plain].length, Math.floor(elapsed / 100)),
@@ -75,5 +75,7 @@ test('split bubbles hide only their last Chinese comma or period without changin
   assert.equal(reveal('甲。。').finalText, '甲。')
   assert.equal(reveal('甲。』').finalText, '甲。』')
   assert.equal(reveal('甲！').finalText, '甲！')
+  assert.equal(reveal('甲；').finalText, '甲')
+  assert.equal(reveal('甲；；').finalText, '甲；')
   assert.equal(reveal('甲。', false).finalText, '甲。')
 })

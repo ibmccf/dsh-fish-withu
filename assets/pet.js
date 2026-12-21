@@ -11,11 +11,14 @@
  */
 import { createWakeUtterance, WAKE_WINDOW_MS, wakeWindow } from './wake-audio.js'
 import { createMicMeter } from './mic-meter.js'
-import { dropSpeechBatch, isBubbleLeadWindow, nextSpeechSegment, prepareSpeechBatch } from './bubble-queue.js'
+import { dropSpeechBatch, isBubbleLeadWindow, isSpeechOverrun, nextSpeechSegment, prepareSpeechBatch } from './bubble-queue.js'
 import { createSpeechLookahead } from './speech-lookahead.js'
-import { createBubbleReveal } from './bubble-reveal.js'
+import { createPcm16Decoder, encodePcmWav } from './pcm-stream.js'
+import { createBubbleReveal, subtitleSteps } from './bubble-reveal.js'
 import { normalizeThinkingStyle, thinkingFontSize, thinkingTextShadow } from './thinking-style.js'
 import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
+import { gateSpeechSamples } from './voice-gate.js'
+import { formatHistoryTime, messageHistoryText, pushBubbleHistory } from './bubble-history.js'
 
 (() => {
   'use strict'
@@ -23,6 +26,8 @@ import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
   const params = new URLSearchParams(location.search)
   const settingsWindow = params.get('view') === 'settings'
   if (settingsWindow) document.body.classList.add('native-settings')
+  const historyWindow = params.get('view') === 'history'
+  if (historyWindow) document.body.classList.add('history-view')
   const token = params.get('token') || ''
   const bridge = window.chrome && window.chrome.webview ? window.chrome.webview : null
   const $ = id => document.getElementById(id)
@@ -30,6 +35,7 @@ import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
     wrap: $('pet-wrap'), sprite: $('sprite'), canvas: $('live2d'), bubble: $('bubble'),
     bubbleText: $('bubble-text'), bubbleMore: $('bubble-more'), bubbleTail: $('bubble-tail'), menu: $('menu'), panel: $('panel'),
     thinking: $('thinking'), thinkingText: $('thinking-text'),
+    history: $('history'), historyList: $('history-list'), historyTitle: $('history-title'), historyClose: $('history-close'),
   }
 
   const BASE = 240
@@ -40,6 +46,7 @@ import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
   const TEXT = {
     zh: {
       settings: '设置', hide: '隐藏桌宠', restart: '重启桌宠', quit: '退出桌宠', saySomething: '说点什么…',
+      history: '气泡历史记录', historyEmpty: '暂无记录',
       skipMessage: '跳过本次对话',
       restartStarting: '正在重启桌宠…', restartFailed: '无法重启桌宠：{e}',
       menuVoiceTarget: '语音预计发送到', menuVoiceWakeTarget: '唤醒语音预计发送到',
@@ -51,6 +58,7 @@ import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
       sBubbleOut: '输出气泡（她说话，位于头顶）', sBubbleIn: '输入气泡（麦克风，位于胸前）',
       preventBubbleInterrupt: '气泡防打断', preventBubbleInterruptNote: '开启后，新消息按顺序等待当前气泡显示和播报结束。',
       bubbleLeadSeconds: '提前切换时间（秒）', bubbleLeadNote: '0 为关闭。只在同一条长消息内提前显示下一泡，不截断语音；适用于 HTTP / MiniMax，系统语音不提前。',
+      bubbleOverrunSeconds: '文字完语音超时（秒）', bubbleOverrunNote: '气泡文字全部显示后，语音再超过这个秒数还没结束，就掐掉语音切下一句。0 表示文字显示完立即切换。',
       bubbleLeadNeedsReload: '当前运行的插件还不支持此设置。请完全退出并重新打开 DSH（不是只点「重启桌宠」）。',
       bubbleLeadNotSaved: '提前切换时间未保存：桌宠没有确认新值，请重试。',
       micWaitForSpeech: '桌宠正在播报，等播完后再按住说话。', ttsQueued: '试听已提交到桌宠队列。',
@@ -62,6 +70,12 @@ import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
       sVoice: '语音 (TTS)', ttsMode: '模式', ttsOff: '关闭', ttsSapi: '系统语音（离线）', ttsHttp: 'HTTP 接口',
       ttsVoice: '音色', ttsDefaultVoice: '默认', ttsRate: '语速', ttsVolume: '音量',
       ttsUrl: '接口地址 (POST)', ttsModel: '模型', ttsVoiceId: '音色 ID', ttsKeyEnv: 'API Key 环境变量', ttsGroupId: 'GroupId',
+      ttsPitch: '音高 pitch', ttsPitchNote: '-12~12 的半音偏移，0 为原声。',
+      ttsModifyPitch: '效果·低沉/明亮', ttsModifyIntensity: '效果·柔和/力量', ttsModifyTimbre: '效果·磁性/清脆',
+      ttsModifyNote: 'MiniMax 声音效果器滑杆，0 为原声、不发送该项。',
+      ttsTextNorm: '高质量归一化', ttsTextNormNote: '数字、日期等朗读更准，延迟略高；仅 HD 非流式生效。',
+      ttsSubtitle: '字幕时间戳', ttsSubtitleNote: '请求词级时间戳，让气泡文字跟语音对齐；仅 HD。',
+      ttsStream: '流式生成（边合成边播）', ttsStreamNote: '文字仍一次完整提交，音频分片到达就播放；流式时不发送 HD 音色修饰、字幕对齐和高质量归一化。',
       ttsGroupIdNote: 'MiniMax GroupId，可留空。',
       ttsEmotion: '情绪', ttsEmotionDefault: '跟随音色默认', ttsEmotionHappy: '开心', ttsEmotionSad: '悲伤', ttsEmotionAngry: '生气',
       ttsEmotionFearful: '害怕', ttsEmotionDisgusted: '厌恶', ttsEmotionSurprised: '惊讶', ttsEmotionCalm: '平静',
@@ -92,7 +106,11 @@ import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
       voiceTargetNote: '● 表示最近处理过消息的会话。「最近选中」跟随你在 DSH 中点开的会话，不用先发消息。',
       voiceTargetWebUnavailable: '未发送：请先在 DSH 打开一个可发送的会话',
       voiceDevice: '麦克风', voiceDeviceAuto: '系统默认', voiceDeviceMissing: '（已拔出的设备）', voiceDeviceN: '麦克风',
-      asrMode: '识别方式', asrDsh: 'DSH 内置语音识别', asrHttp: 'HTTP 接口（OpenAI 兼容）',
+      asrMode: '识别方式', asrDsh: 'DSH 内置语音识别（SenseVoice-Small 本机）', asrDeepseek: 'DSH 云端识别（DeepSeek ASR）', asrHttp: 'HTTP 接口（OpenAI 兼容）',
+      asrDeepseekNote: '固定用 DeepSeek 官方 ASR 接口（只发送录音文件），密钥自动读取 DSH 内置的 DEEPSEEK_API_KEY 环境变量，不用填地址、模型或密钥。唤醒词仍走 DSH 内置识别（SenseVoice-Small 本机模型）。',
+      asrDeepseekFound: '已找到 DEEPSEEK_API_KEY，可以直接使用。', asrDeepseekMissing: '还没有 DEEPSEEK_API_KEY：请在 DSH 的 API 设置里添加这个环境变量。',
+      asrQwen: '千问 ASR（内置网关）',
+      asrQwenNote: '固定用千问网关的 chat 接口识别（音频以消息形式发送），不用填地址；密钥存在下方凭据库（或 DSH 的 DASHSCOPE_API_KEY 环境变量）。唤醒词仍走 DSH 内置识别（SenseVoice-Small 本机模型）。',
       asrUrl: '识别接口地址 (POST)', asrModel: '模型', asrKeyEnv: 'API Key 环境变量', asrModelHint: 'whisper-1（留空则不发送）',
       asrKey: 'API Key（存 DSH 凭据库）', asrKeySave: '保存', asrKeyClear: '清除',
       asrKeySaved: '已保存到凭据库。', asrKeyMissing: '还没有保存。', asrKeyReadOnly: '凭据库是只读的，无法保存。', asrKeyStatusUnknown: '无法读取凭据状态。',
@@ -131,6 +149,7 @@ import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
     },
     en: {
       settings: 'Settings', hide: 'Hide pet', restart: 'Restart pet', quit: 'Quit pet', saySomething: 'Say something…',
+      history: 'Bubble history', historyEmpty: 'No records yet',
       skipMessage: 'Skip this message',
       restartStarting: 'Restarting the pet…', restartFailed: 'Could not restart the pet: {e}',
       menuVoiceTarget: 'Speech destination', menuVoiceWakeTarget: 'Wake-word speech destination',
@@ -142,6 +161,7 @@ import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
       sBubbleOut: 'Output bubble (her speech, above her head)', sBubbleIn: 'Input bubble (microphone, on her chest)',
       preventBubbleInterrupt: 'Prevent bubble interruptions', preventBubbleInterruptNote: 'New messages wait in order until the current bubble finishes displaying and speaking.',
       bubbleLeadSeconds: 'Switch bubble early (seconds)', bubbleLeadNote: '0 turns this off. Only previews the next part of the same message without cutting off audio. Works with HTTP and MiniMax, not system voices.',
+      bubbleOverrunSeconds: 'Cut lingering speech (seconds)', bubbleOverrunNote: 'Seconds to wait after the bubble text is fully shown before cutting speech that still has not ended and moving to the next line. 0 cuts as soon as the text completes.',
       bubbleLeadNeedsReload: 'The running plugin does not support this setting. Quit and reopen DSH completely; restarting just the pet is not enough.',
       bubbleLeadNotSaved: 'Bubble lead time was not saved: the pet did not confirm the new value. Try again.',
       micWaitForSpeech: 'Wait for the pet to finish speaking before holding to talk.', ttsQueued: 'Sample submitted to the pet’s speech queue.',
@@ -153,6 +173,12 @@ import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
       sVoice: 'Voice (TTS)', ttsMode: 'Mode', ttsOff: 'Off', ttsSapi: 'System voice (offline)', ttsHttp: 'HTTP endpoint',
       ttsVoice: 'Voice', ttsDefaultVoice: 'Default', ttsRate: 'Speed', ttsVolume: 'Volume',
       ttsUrl: 'Endpoint (POST)', ttsModel: 'Model', ttsVoiceId: 'Voice ID', ttsKeyEnv: 'API key env var', ttsGroupId: 'GroupId',
+      ttsPitch: 'Pitch', ttsPitchNote: 'Semitone shift from -12 to 12; 0 is the original pitch.',
+      ttsModifyPitch: 'Effect · deep/bright', ttsModifyIntensity: 'Effect · soft/strong', ttsModifyTimbre: 'Effect · rich/crisp',
+      ttsModifyNote: 'MiniMax voice-effect sliders; 0 is the original sound and is not sent.',
+      ttsTextNorm: 'HQ text normalization', ttsTextNormNote: 'More accurate number/date reading, slightly slower; HD non-streaming only.',
+      ttsSubtitle: 'Subtitle timestamps', ttsSubtitleNote: 'Requests word-level timestamps so the bubble text tracks the speech; HD only.',
+      ttsStream: 'Streamed synthesis (play while generating)', ttsStreamNote: 'The text is still one complete request; audio plays as chunks arrive. HD voice effects, subtitle alignment and HQ normalization are not sent while streaming.',
       ttsGroupIdNote: 'Optional MiniMax GroupId.',
       ttsEmotion: 'Emotion', ttsEmotionDefault: "Voice default", ttsEmotionHappy: 'Happy', ttsEmotionSad: 'Sad', ttsEmotionAngry: 'Angry',
       ttsEmotionFearful: 'Fearful', ttsEmotionDisgusted: 'Disgusted', ttsEmotionSurprised: 'Surprised', ttsEmotionCalm: 'Calm',
@@ -183,7 +209,11 @@ import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
       voiceTargetNote: '● marks the conversation that last processed a message. “Most recently selected” follows the conversation you open in DSH, even before you send a message.',
       voiceTargetWebUnavailable: 'Not sent: open a conversation in DSH first',
       voiceDevice: 'Microphone', voiceDeviceAuto: 'System default', voiceDeviceMissing: '(device unplugged)', voiceDeviceN: 'Microphone',
-      asrMode: 'Recognition', asrDsh: "DSH's own speech service", asrHttp: 'HTTP endpoint (OpenAI-compatible)',
+      asrMode: 'Recognition', asrDsh: "DSH's own speech service (SenseVoice-Small, on-device)", asrDeepseek: 'DSH cloud (DeepSeek ASR)', asrHttp: 'HTTP endpoint (OpenAI-compatible)',
+      asrDeepseekNote: "Fixed to DeepSeek's official ASR endpoint (audio file only). The key is read automatically from DSH's built-in DEEPSEEK_API_KEY environment variable — no URL, model or key to fill in. The wake word still uses DSH's own on-device service.",
+      asrDeepseekFound: 'DEEPSEEK_API_KEY found — ready to use.', asrDeepseekMissing: 'DEEPSEEK_API_KEY is not configured yet: add that environment variable in DSH API settings.',
+      asrQwen: 'Qwen ASR (built-in gateway)',
+      asrQwenNote: "Fixed to the Qwen gateway's chat endpoint (audio sent as a message); no URL to fill in. The key is kept in the credential field below (or DSH's DASHSCOPE_API_KEY environment variable). The wake word still uses DSH's own service (SenseVoice-Small, on-device).",
       asrUrl: 'Endpoint (POST)', asrModel: 'Model', asrKeyEnv: 'API key env var', asrModelHint: 'whisper-1 (empty = not sent)',
       asrKey: 'API key (in the DSH credential store)', asrKeySave: 'Save', asrKeyClear: 'Clear',
       asrKeySaved: 'Saved in the credential store.', asrKeyMissing: 'Nothing saved yet.', asrKeyReadOnly: 'The credential store is read-only.', asrKeyStatusUnknown: 'Could not read the credential status.',
@@ -322,6 +352,18 @@ import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
       // setting again, which asks for the window the settings want.
       lastHit = ''
       syncLayout()
+    } else if (data.t === 'mask-reset') {
+      maskKey = ''
+    } else if (data.t === 'pet-input') {
+      if (data.kind === 'contextmenu') {
+        if (!panelOpen) openMenu(data.x, data.y)
+        return
+      }
+      els.wrap.dispatchEvent(new PointerEvent(data.kind, {
+        bubbles: true, pointerId: data.id, pointerType: data.id ? 'touch' : 'mouse',
+        isPrimary: !press || press.id === data.id, button: 0,
+        clientX: data.x, clientY: data.y, screenX: data.sx, screenY: data.sy,
+      }))
     } else if (data.t === 'cursor') {
       // The host reports the pointer on every move and on every query. Only a *move* counts as
       // attention: a pointer parked on one spot releases her after `GAZE_IDLE_MS`.
@@ -348,6 +390,27 @@ import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
     } else if (data.t === 'folder') {
       const waiter = folderWaiters.get(data.id)
       if (waiter) { folderWaiters.delete(data.id); waiter(data.path || null) }
+    } else if (data.t === 'history-request') {
+      // The history window asks for the list it should show; the pet page owns it.
+      if (!historyWindow) sendHost({ t: 'history-data', entries: bubbleHistory })
+    } else if (data.t === 'history-data') {
+      if (historyWindow && Array.isArray(data.entries)) {
+        // Oldest first, the same order the box shows: the newest message sits at the bottom.
+        // A refresh with entries already on screen keeps the reading position instead of
+        // jumping to the end.
+        const refresh = historyViewEntries.length > 0
+        historyViewEntries = data.entries.filter(entry => entry && typeof entry.text === 'string')
+        els.history.classList.remove('hidden')
+        renderHistory(historyViewEntries, refresh)
+      }
+    } else if (data.t === 'history-entry') {
+      if (historyWindow && data.entry && typeof data.entry.text === 'string') {
+        // A live entry is the newest message, so it is appended below what is on screen.
+        const entry = pushBubbleHistory(historyViewEntries, data.entry.text, data.entry.at)
+        if (!entry) return
+        els.history.classList.remove('hidden')
+        renderHistory(historyViewEntries, true)
+      }
     }
   }
 
@@ -362,8 +425,8 @@ import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
         if (previousScale !== next.config?.scale) layoutPet()
       } catch (error) { report('error', error) }
     })
-    source.addEventListener('say', event => { if (settingsWindow) return; try { enqueue(JSON.parse(event.data)) } catch (error) { report('error', error) } })
-    source.addEventListener('thinking', event => { if (settingsWindow) return; try { const data = JSON.parse(event.data); setThinking(data?.active === true, data?.permission === true) } catch {} })
+    source.addEventListener('say', event => { if (settingsWindow || historyWindow) return; try { enqueue(JSON.parse(event.data)) } catch (error) { report('error', error) } })
+    source.addEventListener('thinking', event => { if (settingsWindow || historyWindow) return; try { const data = JSON.parse(event.data); setThinking(data?.active === true, data?.permission === true) } catch {} })
     source.addEventListener('clear', () => clearQueue())
     source.addEventListener('effect', event => { try { const data = JSON.parse(event.data); if (data.name === 'pop') clickEffect(); if (data.name === 'open-settings') togglePanel(true) } catch {} })
     source.onerror = () => { /* EventSource reconnects on its own */ }
@@ -378,6 +441,8 @@ import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
     const before = previous && previous.config ? previous.config : null
     applyConfig(before)
     setThinking(next?.status?.thinking?.active === true, next?.status?.thinking?.permission === true)
+    // The history window's titles follow the configured language once it arrives.
+    if (historyWindow) renderHistory(historyViewEntries, true)
   }
 
   // ---- "思考中...." ---------------------------------------------------------
@@ -609,6 +674,10 @@ import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
     }
     if (!els.menu.classList.contains('hidden')) {
       const rect = els.menu.getBoundingClientRect()
+      regions.push([rect.left, rect.top, rect.width, rect.height, 0])
+    }
+    if (!els.history.classList.contains('hidden')) {
+      const rect = els.history.getBoundingClientRect()
       regions.push([rect.left, rect.top, rect.width, rect.height, 0])
     }
     return regions.map(region => region.map(value => Math.round(value)))
@@ -1569,6 +1638,24 @@ import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
 
   const shownBubbles = { speech: '', voice: '', wave: false }
 
+  // Every speech message as it starts to appear, oldest first; the history box renders the
+  // same order, so the newest message ends up at the bottom. One entry per message, holding
+  // the line before splitText cut it into bubbles. Session only: reloading the pet page
+  // clears the list.
+  const bubbleHistory = []
+  // The history window's own copy, oldest first too, fed by the host's relays (see
+  // onHostMessage); the pet page never renders from it.
+  let historyViewEntries = []
+
+  function recordBubbleHistory(text) {
+    if (settingsWindow || historyWindow) return
+    const entry = pushBubbleHistory(bubbleHistory, text, Date.now())
+    if (!entry) return
+    if (!els.history.classList.contains('hidden')) renderHistory(null, true)
+    // Keep an open history window current without resending the whole list each message.
+    if (bridge) sendHost({ t: 'history-entry', entry })
+  }
+
   function hostBubble(kind, text, visible, wave) {
     if (!bridge) return false
     if (visible === false) shownBubbles[kind] = ''
@@ -1682,6 +1769,19 @@ import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
     }
     if (usesHttpSpeech(tts)) {
       try {
+        if (tts.mode === 'minimax' && tts.stream === true) {
+          const voiceKey = speechVoiceKey(tts)
+          const cached = playback.signal ? await speechLookahead.take(chunk, voiceKey, playback.signal) : null
+          playback.signal?.throwIfAborted()
+          const prepared = cached ?? await openStreamingSpeech(chunk, playback.signal)
+          playback.signal?.throwIfAborted()
+          if (playback.signal && voiceKey === speechVoiceKey(cfg.tts)) speechLookahead.prime(playback.next, voiceKey)
+          const seconds = await playStreamingSpeech(prepared, volume, {
+            ...playback,
+            onStart: (subtitles) => { setTalking(true); playback.onStart?.(subtitles ?? prepared.subtitles) },
+          })
+          return { seconds: Number(seconds) || 0 }
+        }
         const voiceKey = speechVoiceKey(tts)
         const cached = playback.signal ? await speechLookahead.take(chunk, voiceKey, playback.signal) : null
         playback.signal?.throwIfAborted()
@@ -1691,7 +1791,7 @@ import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
         if (playback.signal && voiceKey === speechVoiceKey(cfg.tts)) speechLookahead.prime(playback.next, voiceKey)
         const seconds = await playHttpSpeech(prepared, volume, {
           ...playback,
-          onStart: () => { setTalking(true); playback.onStart?.() },
+          onStart: () => { setTalking(true); playback.onStart?.(prepared.subtitles) },
         })
         return { seconds: Number(seconds) || 0 }
       } catch (error) {
@@ -1717,7 +1817,25 @@ import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
   const spokenText = chunk => chunk.speech || chunk.text
   const usesHttpSpeech = tts => tts.mode === 'http' || tts.mode === 'minimax'
   const speechVoiceKey = tts => JSON.stringify(tts)
-  const speechLookahead = createSpeechLookahead(prepareHttpSpeech)
+  // Prepare the next segment the same way the current one is played: a MiniMax stream is opened
+  // early (its chunks wait in the response) and a plain HTTP clip is fetched as before.
+  const speechLookahead = createSpeechLookahead((chunk, signal) => {
+    const current = cfg?.tts || {}
+    return current.mode === 'minimax' && current.stream === true
+      ? openStreamingSpeech(chunk, signal)
+      : prepareHttpSpeech(chunk, signal)
+  })
+
+  /** Word timestamps the Host fetched alongside a MiniMax clip, when subtitles are on. */
+  function subtitleWordsFromHeader(response) {
+    try {
+      const raw = response.headers?.get?.('x-subtitle-words')
+      if (!raw) return undefined
+      const base64 = raw.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (raw.length % 4)) % 4)
+      const words = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(base64), char => char.charCodeAt(0))))
+      return Array.isArray(words) && words.length ? words : undefined
+    } catch { return undefined }
+  }
 
   async function prepareHttpSpeech(chunk, signal) {
     const text = spokenText(chunk)
@@ -1726,17 +1844,18 @@ import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       // `emotion` is a per-line tone for MiniMax; without it the plugin's configured tone applies.
-      body: JSON.stringify(emotion ? { text, emotion } : { text }),
+      body: JSON.stringify({ text, ...(emotion ? { emotion } : {}), stream: false }),
       credentials: 'same-origin', signal,
     })
     if (!response.ok) throw new Error(`HTTP ${response.status}`)
     const buffer = await response.arrayBuffer()
+    const subtitles = subtitleWordsFromHeader(response)
     signal?.throwIfAborted()
     const context = getAudioContext()
-    if (!context) return { buffer }
+    if (!context) return { buffer, subtitles }
     const audioBuffer = await context.decodeAudioData(buffer)
     signal?.throwIfAborted()
-    return { audioBuffer, context }
+    return { audioBuffer, context, subtitles }
   }
 
   async function playHttpSpeech({ buffer, audioBuffer, context }, volume, { onProgress, onStart, signal } = {}) {
@@ -1842,6 +1961,211 @@ import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
     return audioBuffer.duration
   }
 
+  /** Open the Host's MiniMax audio stream; this resolves before the whole clip has arrived. */
+  async function openStreamingSpeech(chunk, signal) {
+    const text = spokenText(chunk)
+    const { emotion } = chunk
+    const response = await fetch(`api/tts?token=${encodeURIComponent(token)}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text, ...(emotion ? { emotion } : {}), stream: true }),
+      credentials: 'same-origin', signal,
+    })
+    if (!response.ok) {
+      const payload = await response.json().catch(() => null)
+      throw new Error(payload?.error || `HTTP ${response.status}`)
+    }
+    const type = String(response.headers.get('content-type') || '')
+    if (!/audio\/pcm/i.test(type)) {
+      // An older Host (or a deployment that ignored streaming) answers with one complete clip.
+      const buffer = await response.arrayBuffer()
+      signal?.throwIfAborted()
+      const subtitles = subtitleWordsFromHeader(response)
+      const context = getAudioContext()
+      if (!context) return { buffer, subtitles }
+      const audioBuffer = await context.decodeAudioData(buffer)
+      signal?.throwIfAborted()
+      return { audioBuffer, context, subtitles }
+    }
+    return { response, rate: Number(response.headers.get('x-audio-sample-rate')) || 32000 }
+  }
+
+  /**
+   * Play a PCM16 mono stream while it is still being synthesized: every received chunk becomes a
+   * scheduled AudioBuffer, and the mouth follows chunks that are actually sounding. Resolves after
+   * the last scheduled buffer ends.
+   */
+  async function playStreamingSpeech(prepared, volume, playback = {}) {
+    // A complete clip from the fallback path is played by the existing decoded-clip player.
+    if (!prepared?.response) return playHttpSpeech(prepared, volume, playback)
+    const { response, rate } = prepared
+    const { onProgress, onStart, signal } = playback
+    signal?.throwIfAborted()
+    const context = getAudioContext()
+    if (!context) return playStreamingFallback(response, rate, volume, { onProgress, onStart, signal })
+
+    const output = context.createWaveShaper()
+    output.curve = softClipCurve(1.6)
+    output.oversample = '2x'
+    output.connect(context.destination)
+
+    const decoder = createPcm16Decoder()
+    const sources = new Set()
+    const mouth = { entries: [], stepMs: 33 }
+    audioMouth = mouth
+    let reader = null
+    let started = false
+    let startAt = 0
+    let cursor = 0
+    let played = 0
+    let streamDone = false
+    let finishResolve
+    const finished = new Promise(resolve => { finishResolve = resolve })
+    const checkFinished = () => { if (streamDone && sources.size === 0) finishResolve() }
+    const stopSources = () => {
+      for (const item of sources) {
+        item.source.onended = null
+        try { item.source.stop() } catch { /* already ended */ }
+        try { item.source.disconnect(); item.gain.disconnect() } catch {}
+      }
+      sources.clear()
+    }
+    const onAbort = () => {
+      stopSources()
+      // A prefetched response is no longer tied to this playback's signal; cancel its reader too.
+      try { reader?.cancel() } catch { /* already closed */ }
+      finishResolve()
+    }
+    if (signal) {
+      signal.throwIfAborted()
+      signal.addEventListener('abort', onAbort, { once: true })
+    }
+    const tick = () => {
+      if (audioMouth !== mouth) return
+      const now = context.currentTime
+      let level = 0
+      for (let index = mouth.entries.length - 1; index >= 0; index--) {
+        const entry = mouth.entries[index]
+        if (now < entry.start) continue
+        const frame = Math.floor(((now - entry.start) * 1000) / entry.stepMs)
+        if (frame < entry.frames.length) level = entry.frames[frame]
+        break
+      }
+      mouthLevel = level
+      if (started) onProgress?.(played, now - startAt)
+      requestAnimationFrame(tick)
+    }
+    try {
+      reader = response.body?.getReader()
+      if (!reader) throw new Error('audio stream unavailable')
+      tick()
+      for (;;) {
+        const { value, done } = await reader.read()
+        signal?.throwIfAborted()
+        if (done) break
+        const samples = decoder.push(value)
+        if (!samples.length) continue
+        const buffer = context.createBuffer(1, samples.length, rate)
+        buffer.copyToChannel(samples, 0)
+        let squares = 0
+        for (let index = 0; index < samples.length; index++) squares += samples[index] * samples[index]
+        const rms = Math.sqrt(squares / samples.length)
+        const normalise = rms > 1e-5 ? clamp(0.16 / rms, 1, 12) : 1
+        const gain = context.createGain()
+        gain.gain.value = clamp(normalise * volume, 0, 12)
+        gain.connect(output)
+        const source = context.createBufferSource()
+        source.buffer = buffer
+        source.connect(gain)
+        const now = context.currentTime
+        if (!started) {
+          startAt = now + 0.03
+          cursor = startAt
+          started = true
+          onStart?.()
+        } else if (cursor < now + 0.01) {
+          // The stream arrived slower than real time: start the new chunk slightly ahead.
+          cursor = now + 0.03
+        }
+        const item = { source, gain }
+        mouth.entries.push({ ...voiceLevels(buffer), start: cursor })
+        source.onended = () => {
+          sources.delete(item)
+          try { source.disconnect(); gain.disconnect() } catch {}
+          checkFinished()
+        }
+        sources.add(item)
+        source.start(cursor)
+        cursor += buffer.duration
+        played += buffer.duration
+      }
+      streamDone = true
+      checkFinished()
+      await finished
+      signal?.throwIfAborted()
+      return played
+    } finally {
+      signal?.removeEventListener('abort', onAbort)
+      try { await reader?.cancel() } catch { /* already closed */ }
+      stopSources()
+      if (audioMouth === mouth) { audioMouth = null; mouthLevel = 0 }
+      try { output.disconnect() } catch {}
+    }
+  }
+
+  /** No WebAudio: collect the PCM stream and play it as one WAV element (no partial playback). */
+  async function playStreamingFallback(response, rate, volume, { onProgress, onStart, signal } = {}) {
+    signal?.throwIfAborted()
+    const reader = response.body?.getReader()
+    if (!reader) throw new Error('audio stream unavailable')
+    const parts = []
+    let length = 0
+    const onAbort = () => { try { reader.cancel() } catch { /* already closed */ } }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    try {
+      for (;;) {
+        const { value, done } = await reader.read()
+        signal?.throwIfAborted()
+        if (done) break
+        parts.push(value)
+        length += value.length
+      }
+    } finally {
+      signal?.removeEventListener('abort', onAbort)
+      try { await reader.cancel() } catch { /* already closed */ }
+    }
+    if (!length) return 0
+    const pcm = new Uint8Array(length)
+    let offset = 0
+    for (const part of parts) { pcm.set(part, offset); offset += part.length }
+    const url = URL.createObjectURL(encodePcmWav(pcm, rate))
+    const audio = new Audio(url)
+    const progress = () => onProgress?.(audio.duration, audio.currentTime)
+    let abort
+    try {
+      await new Promise((resolve, reject) => {
+        abort = () => { audio.pause(); reject(signal.reason) }
+        signal?.addEventListener('abort', abort, { once: true })
+        audio.volume = Math.min(1, volume)
+        let started = false
+        audio.onplaying = () => {
+          if (!started) { started = true; onStart?.() }
+          progress()
+        }
+        audio.ontimeupdate = progress
+        audio.onended = () => resolve()
+        audio.onerror = () => reject(new Error('audio playback failed'))
+        const play = audio.play()
+        if (play && play.catch) play.catch(() => reject(new Error('audio playback failed')))
+      })
+    } finally {
+      signal?.removeEventListener('abort', abort)
+      audio.onplaying = audio.ontimeupdate = audio.onended = audio.onerror = null
+      URL.revokeObjectURL(url)
+    }
+    return Number.isFinite(audio.duration) ? audio.duration : length / 2 / rate
+  }
+
   /** One RMS value per `stepMs` of mono-mixed audio, normalised by the clip's 95th percentile. */
   function voiceLevels(audioBuffer, stepMs = 33) {
     const rate = audioBuffer.sampleRate
@@ -1887,13 +2211,14 @@ import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
   // One reveal at a time: the rAF loop stops as soon as `reveal` no longer points at its state.
   let reveal = null
 
-  function startReveal(model, cues, { previewRemaining = null, deferCues = false, hideTrailingPunctuation = false } = {}) {
+  function startReveal(model, cues, { previewRemaining = null, deferCues = false, hideTrailingPunctuation = false, historyText = null } = {}) {
     const state = createBubbleReveal({
       model, cues, deferCues, hideTrailingPunctuation, started: performance.now(),
       shownAt: window.PetTimeline?.shownAt ?? (line => [...line.plain].length),
     })
     reveal = state
     let waitingForFirstCharacter = previewRemaining !== null
+    let recorded = false
     let framePending = false
     const schedule = () => {
       if (!framePending) { framePending = true; requestAnimationFrame(tick) }
@@ -1909,6 +2234,14 @@ import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
           showBubble(text, previewRemaining)
         }
       } else if (text !== null) setBubbleText(text)
+      // Record the message once its first characters are actually on screen, not the partial
+      // text of that frame; a segment replaced before showing never gets recorded. Only the
+      // message's first segment carries `historyText`: the history lists the whole message
+      // once, not each of the bubbles it was split into.
+      if (!recorded && text) {
+        recorded = true
+        if (historyText) recordBubbleHistory(historyText)
+      }
       for (const cue of due) runCue(cue.tokens, cue.hold)
       if (pending) schedule()
     }
@@ -1928,7 +2261,16 @@ import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
     if (replace) clearQueue()
     const batchKey = {}
     const hideTrailingPunctuation = chunks.length > 1
-    queue.push(...chunks.map(chunk => ({ ...chunk, batch: batchKey, hideTrailingPunctuation })))
+    // `batch.text` is the message before splitText cut it into bubbles; only the first segment
+    // carries it (later segments record nothing), so a split message appears once in the
+    // history. Local lines have no batch text: the line itself is the whole message.
+    const message = messageHistoryText(batch, chunks)
+    queue.push(...chunks.map((chunk, index) => ({
+      ...chunk,
+      batch: batchKey,
+      hideTrailingPunctuation,
+      historyText: index === 0 ? message : null,
+    })))
     if (!current) void advance()
   }
 
@@ -1943,12 +2285,36 @@ import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
     const continuing = preview?.chunk === chunk
     const parsed = continuing ? preview.parsed : parseCues(chunk.text)
     const model = continuing ? preview.model : timelineFor(parsed.display)
+    // What the history entry shows: the message itself, with the body cues the bubble turns
+    // into gestures stripped out. Null on the later segments of a split message.
+    const historyText = chunk.historyText ? parseCues(chunk.historyText).display : null
     if (!continuing) showBubble('', queue.length)
     const state = continuing ? preview.state : startReveal(model, parsed.cues, {
       hideTrailingPunctuation: chunk.hideTrailingPunctuation,
+      historyText,
     })
     const minMs = clamp(Number(cfg?.bubbleMinMs) || 1400, 400, 20000)
     const leadSeconds = clamp(Number(cfg?.bubble?.speech?.leadSeconds) || 0, 0, 2)
+    // Speech overrun guard: once the bubble text is fully shown, lingering audio only gets a
+    // grace period (configurable, default 5s; 0 = cut at once) before this line is cut and the
+    // next one starts — a clip must not hold the bubble hostage long after its own text ended.
+    const overrunRaw = Number(cfg?.bubble?.speech?.overrunSeconds)
+    const overrunMs = clamp(Number.isFinite(overrunRaw) ? overrunRaw * 1000 : 5000, 0, 60000)
+    let speechStartedAt = 0
+    let textDoneAt = 0
+    let speechTimedOut = false
+    let overrunWatch = setInterval(() => {
+      if (signal.aborted || speechTimedOut) { clearInterval(overrunWatch); overrunWatch = null; return }
+      if (state.done && !textDoneAt) textDoneAt = performance.now()
+      if (!textDoneAt) return
+      if (!isSpeechOverrun({ doneAt: textDoneAt, speechStartedAt: speechStartedAt || null, now: performance.now(), graceMs: overrunMs })) return
+      speechTimedOut = true
+      clearInterval(overrunWatch); overrunWatch = null
+      report('info', `voice overrun: text complete and speech still playing after ${overrunMs}ms grace; cutting to the next line`)
+      sendHost({ t: 'stop-speech' })
+      playback.abort()
+    }, 200)
+    const stopOverrunWatch = () => { if (overrunWatch) { clearInterval(overrunWatch); overrunWatch = null } }
     const onProgress = (duration, elapsed) => {
       if (signal.aborted || queuedPreview) return
       const next = nextSpeechSegment(chunk, queue[0])
@@ -1962,6 +2328,8 @@ import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
         state: startReveal(nextModel, nextParsed.cues, {
           previewRemaining: queue.length - 1, deferCues: true,
           hideTrailingPunctuation: next.hideTrailingPunctuation,
+          // A preview is always a later segment of the same message: it records no history.
+          historyText: next.historyText ? parseCues(next.historyText).display : null,
         }),
       }
     }
@@ -1970,13 +2338,33 @@ import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
     try {
       speech = await speakChunk(chunk, {
         signal, next,
-        onStart: continuing ? state.beginCues : undefined,
+        onStart: (subtitles) => {
+          if (!speechStartedAt) speechStartedAt = performance.now()
+          if (continuing) state.beginCues()
+          // Real word timings, when requested: stretch this reveal onto the audio (never rewind).
+          if (subtitles && reveal === state) {
+            const applied = subtitleSteps(model, subtitles, speechStartedAt - state.started)
+            if (applied) { model.steps = applied.steps; model.duration = applied.duration }
+          }
+        },
         onProgress: leadSeconds > 0 ? onProgress : undefined,
       })
     }
     catch (error) { if (!signal.aborted) report('warn', error) }
-    if (signal.aborted) return
+    stopOverrunWatch()
+    if (signal.aborted && !speechTimedOut) return
     if (continuing) state.beginCues() // Also release cues when synthesis is turned off or fails.
+    if (speechTimedOut) {
+      // The overrun guard already stopped the host voice and aborted the clip: go straight to
+      // the next line instead of waiting out this bubble's minimum display time.
+      setTalking(false)
+      if (reveal === state && !state.done) {
+        state.done = true
+        setBubbleText(state.finalText)
+      }
+      if (current === chunk) void advance()
+      return
+    }
     const seconds = Number(speech && speech.seconds) || 0
     // Even a preview never starts speaking before the current clip has ended.
     const target = Math.max(model.duration, seconds * 1000, minMs)
@@ -2242,8 +2630,13 @@ import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
       if (generation !== talk.generation) return
       const samples = flatten(chunks)
       if (samples.length < rate * 0.25) { showVoiceBubble(t('voiceEmpty'), 2500); return }
+      // Browser noise suppression lets mouse clicks through, and the recogniser turns a clip
+      // of silence-plus-click into a lone "嗯": gate it here so click-only clips never upload
+      // and edge clicks (press/release) are cut from clips that do contain speech.
+      const gated = gateSpeechSamples(samples, rate)
+      if (!gated.speechMs) { showVoiceBubble(t('voiceEmpty'), 2500); return }
       showVoiceBubble(t('voiceSending'))
-      const wav = encodeWav(resample(samples, rate, 16000), 16000)
+      const wav = encodeWav(resample(gated.samples, rate, 16000), 16000)
       const response = await fetch('api/voice', {
         method: 'POST', body: wav, credentials: 'same-origin',
         headers: { 'content-type': 'application/octet-stream' }, signal: requestSignal(controller, 70000),
@@ -2705,6 +3098,56 @@ import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
     syncLayout()
   }
 
+  // ---- bubble history -------------------------------------------------------
+  // A scroll box drawn in the pet window itself: the messages recorded this session, oldest
+  // first so the newest sits at the bottom, each stamped with when it appeared. Its box joins
+  // the hit regions (see computeHit) so the host delivers pointer and wheel input to it.
+
+  // `entries` is oldest-first when given (the history window's copy); without it the pet
+  // page's own list is rendered, also oldest first. `keepScroll` preserves the reading
+  // position when a live entry is appended below, unless the reader is already at the bottom.
+  function renderHistory(entries = null, keepScroll = false) {
+    const list = entries || bubbleHistory
+    const atBottom = els.historyList.scrollTop + els.historyList.clientHeight >= els.historyList.scrollHeight - 4
+    const scrollTop = els.historyList.scrollTop
+    els.historyTitle.textContent = t('history')
+    els.historyClose.textContent = t('close')
+    els.historyClose.setAttribute('aria-label', t('close'))
+    if (!list.length) {
+      els.historyList.replaceChildren(el('div', { class: 'history-empty', text: t('historyEmpty') }))
+      return
+    }
+    const items = list.map(entry => el('div', { class: 'history-item' }, [
+      el('span', { class: 'history-time', text: formatHistoryTime(entry.at) }),
+      el('div', { class: 'history-text', text: entry.text }),
+    ]))
+    els.historyList.replaceChildren(...items)
+    // Open at the newest message; a live message only pulls the view down when the reader had
+    // already scrolled to the bottom, so someone reading older entries is not yanked away.
+    els.historyList.scrollTop = keepScroll && !atBottom ? scrollTop : els.historyList.scrollHeight
+  }
+
+  function closeHistory() {
+    if (historyWindow) { sendHost({ t: 'close-history' }); return }
+    if (els.history.classList.contains('hidden')) return
+    els.history.classList.add('hidden')
+    lastHit = ''
+    syncLayout()
+  }
+
+  function toggleHistory() {
+    if (!els.history.classList.contains('hidden')) { closeHistory(); return }
+    closeMenu()
+    // With the native host the list lives in its own window, like settings; the in-window
+    // box below is only the plain-browser fallback.
+    if (bridge && !historyWindow) { sendHost({ t: 'open-history' }); return }
+    renderHistory()
+    els.history.classList.remove('hidden')
+    els.historyClose.focus()
+    lastHit = ''
+    syncLayout()
+  }
+
   let restartPending = false
   async function restartPet() {
     if (restartPending) return
@@ -2723,12 +3166,14 @@ import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
   }
 
   function openMenu(x, y) {
+    closeHistory()
     report('info', 'Pet context menu opened')
     const items = [
       // Offered greyed out instead of appearing and disappearing between openings, so the list keeps
       // the same shape whether or not she is talking.
       { key: 'skipMessage', enabled: current !== null, run: skipMessage },
       { key: 'saySomething', run: () => { togglePanel(true); const input = els.panel.querySelector('[data-role="say"]'); if (input) input.focus() } },
+      { key: 'history', run: () => toggleHistory() },
       { key: 'settings', run: () => togglePanel(true) },
       { key: 'hide', run: () => { sendHost({ t: 'hide' }); api('hidden', {}).catch(() => {}) } },
       { key: 'restart', run: () => void restartPet() },
@@ -2737,7 +3182,13 @@ import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
     const heading = el('span', { class: 'menu-voice-heading', text: t('menuVoiceTarget') })
     const target = el('span', { class: 'menu-voice-target', text: t('menuVoiceLoading') })
     const summary = el('div', { id: 'menu-voice-summary', class: 'menu-voice-summary', role: 'status' }, [heading, target])
-    els.menu.replaceChildren(summary)
+    // Top-right cross that only closes the menu: with a shrunken pet the menu
+    // covers the whole window, so clicking away or pressing Escape (the host
+    // window never takes focus) may be the only way out until now.
+    const closeButton = el('button', { class: 'menu-close', type: 'button', text: '✕', onclick: closeMenu })
+    closeButton.setAttribute('aria-label', t('close'))
+    closeButton.title = t('close')
+    els.menu.replaceChildren(closeButton, summary)
     els.menu.setAttribute('aria-describedby', summary.id)
     const showDestination = result => {
       if (!summary.isConnected || els.menu.classList.contains('hidden')) return
@@ -2757,6 +3208,8 @@ import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
       els.menu.appendChild(button)
     }
     els.menu.classList.remove('hidden')
+    // A menu scrolled down last time must reopen at the top, where its cross is.
+    els.menu.scrollTop = 0
     const width = els.menu.offsetWidth
     const height = els.menu.offsetHeight
     const left = clamp(x, 6, Math.max(6, window.innerWidth - width - 6))
@@ -2771,15 +3224,17 @@ import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
     if (panelOpen) return
     event.preventDefault()
     if (els.wrap.contains(event.target) || event.target === els.bubble || els.bubble.contains(event.target)) openMenu(event.clientX, event.clientY)
-    else closeMenu()
+    else { closeMenu(); closeHistory() }
   })
 
-  document.addEventListener('pointerdown', event => { if (!els.menu.contains(event.target)) closeMenu() }, true)
-  document.addEventListener('keydown', event => { if (event.key === 'Escape') { closeMenu(); if (panelOpen) togglePanel(false) } })
+  document.addEventListener('pointerdown', event => { if (!els.menu.contains(event.target)) closeMenu(); if (!els.history.contains(event.target)) closeHistory() }, true)
+  document.addEventListener('keydown', event => { if (event.key === 'Escape') { closeMenu(); closeHistory(); if (panelOpen) togglePanel(false) } })
+  els.historyClose.addEventListener('click', () => closeHistory())
 
   // ---- settings panel -----------------------------------------------------
 
   function togglePanel(open) {
+    if (open) closeHistory()
     if (!open) micMeter?.stop()
     if (bridge) {
       closeMenu()
@@ -3088,6 +3543,7 @@ import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
     if (leadPending === null && leadAvailable && bubbleLeadSave.error) {
       push(el('div', { class: 'note err', role: 'alert', text: t(bubbleLeadSave.error) }))
     }
+    push(row(t('bubbleOverrunSeconds'), range(speechPlace.overrunSeconds ?? 5, 0, 60, 0.5, value => save({ bubble: { speech: { overrunSeconds: value } } })), t('bubbleOverrunNote')))
     push(row(t('bubbleAnchor'), range(speechPlace.anchor ?? 0, -0.5, 1.5, 0.01, value => save({ bubble: { speech: { anchor: value } } })), t('bubbleAnchorNote')))
     push(row(t('bubbleOffsetX'), range(speechPlace.offsetX ?? 0, -400, 400, 1, value => save({ bubble: { speech: { offsetX: value } } }))))
     push(row(t('bubbleOffsetY'), range(speechPlace.offsetY ?? 0, -400, 400, 1, value => save({ bubble: { speech: { offsetY: value } } }))))
@@ -3120,7 +3576,7 @@ import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
     section('sound', t('sVoice'))
     push(row(t('ttsMode'), select([
       { value: 'off', label: t('ttsOff') }, { value: 'sapi', label: t('ttsSapi') }, { value: 'http', label: t('ttsHttp') },
-      { value: 'minimax', label: 'MiniMax Speech 2.8 Turbo' }, { value: 'azure', label: 'Azure Speech' },
+      { value: 'minimax', label: 'MiniMax' }, { value: 'azure', label: 'Azure Speech' },
     ], tts.mode, value => save({ tts: { mode: value } }))))
     const cloudVoice = tts.mode === 'minimax' || tts.mode === 'azure'
     if (cloudVoice) push(credentialControls(tts.mode))
@@ -3140,7 +3596,32 @@ import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
         tts.voice || '',
         value => save({ tts: { voice: value } }),
       )))
-      push(row(t('ttsModel'), textField(tts.model || 'speech-2.8-turbo', value => save({ tts: { model: value } }))))
+      // MiniMax model preset: Turbo by default, HD for the higher-quality finish. A model
+      // name typed in before this switch existed stays selectable so nothing silently changes.
+      const minimaxModel = !tts.model || tts.model === 'tts-1' ? 'speech-2.8-turbo' : tts.model
+      const minimaxModels = [
+        { value: 'speech-2.8-turbo', label: 'speech-2.8-turbo' },
+        { value: 'speech-2.8-hd', label: 'speech-2.8-hd' },
+      ]
+      if (!minimaxModels.some(option => option.value === minimaxModel)) minimaxModels.push({ value: minimaxModel, label: minimaxModel })
+      push(row(t('ttsModel'), select(minimaxModels, minimaxModel, value => save({ tts: { model: value } }))))
+      // HD-only advanced parameters: pitch, the voice-effect sliders, quality text
+      // normalization and word timestamps. Turbo keeps the plain request body.
+      if (minimaxModel.endsWith('-hd')) {
+        push(row(t('ttsPitch'), range(tts.pitch ?? 0, -12, 12, 1, value => save({ tts: { pitch: value } })), t('ttsPitchNote')))
+        push(row(t('ttsModifyPitch'), range(tts.modifyPitch ?? 0, -100, 100, 1, value => save({ tts: { modifyPitch: value } })), t('ttsModifyNote')))
+        push(row(t('ttsModifyIntensity'), range(tts.modifyIntensity ?? 0, -100, 100, 1, value => save({ tts: { modifyIntensity: value } })), t('ttsModifyNote')))
+        push(row(t('ttsModifyTimbre'), range(tts.modifyTimbre ?? 0, -100, 100, 1, value => save({ tts: { modifyTimbre: value } })), t('ttsModifyNote')))
+        const textNormBox = checkbox(tts.textNormQuality === true, value => save({ tts: { textNormQuality: value } }))
+        textNormBox.checked = tts.textNormQuality === true
+        push(row(t('ttsTextNorm'), textNormBox, t('ttsTextNormNote')))
+        const subtitleBox = checkbox(tts.subtitle === true, value => save({ tts: { subtitle: value } }))
+        subtitleBox.checked = tts.subtitle === true
+        push(row(t('ttsSubtitle'), subtitleBox, t('ttsSubtitleNote')))
+      }
+      const streamBox = checkbox(tts.stream === true, value => save({ tts: { stream: value } }))
+      streamBox.checked = tts.stream === true
+      push(row(t('ttsStream'), streamBox, t('ttsStreamNote')))
       push(row(t('ttsGroupId'), textField(tts.groupId, value => save({ tts: { groupId: value } })), t('ttsGroupIdNote')))
       // MiniMax voices that support it take a tone per request; `pet_say` can override it per line.
       push(row(t('ttsEmotion'), select([
@@ -3410,21 +3891,15 @@ import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
     void refreshDevices()
     // Where a transcript comes from: the Host's own speech service, or your own endpoint.
     const asrSelect = el('select', { onchange: event => save({ voice: { asrMode: event.target.value } }) })
-    for (const [value, label] of [['dsh', t('asrDsh')], ['http', t('asrHttp')]]) {
+    for (const [value, label] of [['dsh', t('asrDsh')], ['deepseek', t('asrDeepseek')], ['qwen', t('asrQwen')], ['http', t('asrHttp')]]) {
       const option = el('option', { value, text: label })
       if ((voice.asrMode || 'dsh') === value) option.selected = true
       asrSelect.appendChild(option)
     }
     push(row(t('asrMode'), asrSelect))
-    if (voice.asrMode === 'http') {
-      const asrUrlName = el('label', { text: t('asrUrl') })
-      const asrUrlInput = textField(voice.asrUrl, value => save({ voice: { asrUrl: value } }), 'https://host/v1/audio/transcriptions')
-      const asrUrlHelp = describeSetting(asrUrlName, asrUrlInput, t('asrNote'))
-      push(el('div', { class: 'field' }, [asrUrlName, asrUrlInput, asrUrlHelp]))
-      push(row(t('asrModel'), textField(voice.asrModel, value => save({ voice: { asrModel: value } }), t('asrModelHint'))))
-      push(row(t('asrKeyEnv'), textField(voice.asrApiKeyEnv, value => save({ voice: { asrApiKeyEnv: value } }), 'OPENAI_API_KEY')))
-      // The key itself never goes into settings.json: it is saved in the DSH credential store, and an
-      // env-var name above takes priority when one is given.
+    // The recognition key itself never goes into settings.json: it is saved in the DSH credential
+    // store (shared by the HTTP and Qwen modes), and a named env var takes priority in HTTP mode.
+    const pushAsrKeyField = () => {
       const asrKeyInput = el('input', { type: 'password', placeholder: 'sk-…', autocomplete: 'off' })
       const asrKeyStatus = el('div', { class: 'note', text: '' })
       const presentAsr = result => {
@@ -3449,6 +3924,33 @@ import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
       ]))
       push(asrKeyStatus)
       void callAsr({ action: 'status' })
+    }
+    if (voice.asrMode === 'deepseek') {
+      // The built-in preset needs no fields of its own: the endpoint is fixed and the key comes from
+      // DSH's DEEPSEEK_API_KEY reference at recognition time. The panel only reports whether that
+      // reference currently resolves — the value itself never reaches the page.
+      push(el('div', { class: 'note', text: t('asrDeepseekNote') }))
+      const asrDeepseekStatus = el('div', { class: 'note', text: '' })
+      push(asrDeepseekStatus)
+      void api('asr-deepseek-status', {}).then(result => {
+        asrDeepseekStatus.textContent = result?.configured ? t('asrDeepseekFound') : t('asrDeepseekMissing')
+      }).catch(() => { asrDeepseekStatus.textContent = t('asrDeepseekMissing') })
+    }
+    if (voice.asrMode === 'qwen') {
+      // The built-in Qwen preset fixes the gateway address; only the model name and the key are
+      // panel settings here. The key field is the same credential record the HTTP mode uses.
+      push(el('div', { class: 'note', text: t('asrQwenNote') }))
+      push(row(t('asrModel'), textField(voice.qwenAsrModel, value => save({ voice: { qwenAsrModel: value } }), 'qwen3-asr-flash')))
+      pushAsrKeyField()
+    }
+    if (voice.asrMode === 'http') {
+      const asrUrlName = el('label', { text: t('asrUrl') })
+      const asrUrlInput = textField(voice.asrUrl, value => save({ voice: { asrUrl: value } }), 'https://host/v1/audio/transcriptions')
+      const asrUrlHelp = describeSetting(asrUrlName, asrUrlInput, t('asrNote'))
+      push(el('div', { class: 'field' }, [asrUrlName, asrUrlInput, asrUrlHelp]))
+      push(row(t('asrModel'), textField(voice.asrModel, value => save({ voice: { asrModel: value } }), t('asrModelHint'))))
+      push(row(t('asrKeyEnv'), textField(voice.asrApiKeyEnv, value => save({ voice: { asrApiKeyEnv: value } }), 'OPENAI_API_KEY')))
+      pushAsrKeyField()
     }
     const wakeBox = checkbox(voice.wakeEnabled === true, value => save({ voice: { wakeEnabled: value } }))
     wakeBox.checked = voice.wakeEnabled === true
@@ -3523,6 +4025,14 @@ import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
 
   if (settingsWindow) {
     document.getElementById('stage').classList.add('hidden')
+  } else if (historyWindow) {
+    // The stage stays: #history is this window's whole content (see .history-view in the
+    // CSS). No sprite or hello — the host relays the entries from the pet page, so ask for
+    // the current list now, and again on focus in case the pet page was not up the first time.
+    els.history.classList.remove('hidden')
+    renderHistory(historyViewEntries)
+    sendHost({ t: 'history-request' })
+    window.addEventListener('focus', () => sendHost({ t: 'history-request' }))
   } else {
     mountSprite()
     sendHost({ t: 'contextmenu', v: false })

@@ -26,3 +26,16 @@ export function isBubbleLeadWindow(leadSeconds, duration, elapsed, readable) {
   return readable && leadSeconds > 0 && Number.isFinite(duration) && duration > 0
     && Number.isFinite(elapsed) && elapsed >= 0 && elapsed < duration && duration - elapsed <= leadSeconds
 }
+
+/**
+ * Has speech overrun the finished bubble text by more than the grace period? The grace clock
+ * starts once the text is fully shown — but if the voice only starts after that (synthesis was
+ * still preparing, or this segment was previewed early), it starts at the later of the two, so
+ * a clip never gets cut for time it was not even playing yet. Speech that never starts is cut
+ * when its own grace after the finished text expires.
+ */
+export function isSpeechOverrun({ doneAt, speechStartedAt, now, graceMs }) {
+  if (!doneAt || !Number.isFinite(now) || !Number.isFinite(graceMs)) return false
+  const start = speechStartedAt ? Math.max(doneAt, speechStartedAt) : doneAt
+  return now - start >= graceMs
+}
