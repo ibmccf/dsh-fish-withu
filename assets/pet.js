@@ -19,6 +19,7 @@ import { normalizeThinkingStyle, thinkingFontSize, thinkingTextShadow } from './
 import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
 import { gateSpeechSamples } from './voice-gate.js'
 import { formatHistoryTime, messageHistoryText, pushBubbleHistory } from './bubble-history.js'
+import { LIVE2D_CANVAS, applyTextureFiltering, dynamicResolutionEnabled, resolveBufferStep, steppedBufferSize } from './live2d-resolution.js'
 
 (() => {
   'use strict'
@@ -40,7 +41,7 @@ import { formatHistoryTime, messageHistoryText, pushBubbleHistory } from './bubb
 
   const BASE = 240
   /** Internal render resolution of the pet canvas; the CSS box scales it. */
-  const CANVAS = 1200
+  const CANVAS = LIVE2D_CANVAS
   const DRAG_THRESHOLD = 5
 
   const TEXT = {
@@ -87,6 +88,7 @@ import { formatHistoryTime, messageHistoryText, pushBubbleHistory } from './bubb
       live2dPickModel: '选择模型文件夹…', live2dPickCore: '选择运行时文件夹…', live2dClear: '清除',
       live2dScale: '模型缩放', live2dOffsetY: '垂直偏移',
       touchMask: '触控区域裁切', touchMaskNote: '只在桌宠轮廓内拦截触控。',
+      dynamicResolution: '动态分辨率', dynamicResolutionNote: '按显示大小调整画布缓冲：缩小时降低渲染分辨率、放大时恢复清晰。',
       outfitSwitches: '服装开关',
       chestClothes: '胸衣', chestClothesNote: '开启后每个动作都保持胸口衣服穿着。',
       steelBasin: '钢盆', steelBasinNote: '开启后一直戴着大钢盆。',
@@ -190,6 +192,7 @@ import { formatHistoryTime, messageHistoryText, pushBubbleHistory } from './bubb
       live2dPickModel: 'Pick model folder…', live2dPickCore: 'Pick runtime folder…', live2dClear: 'Clear',
       live2dScale: 'Model scale', live2dOffsetY: 'Vertical offset',
       touchMask: 'Clip to her silhouette', touchMaskNote: 'Only the visible pet silhouette intercepts pointer input.',
+      dynamicResolution: 'Dynamic resolution', dynamicResolutionNote: 'Match the drawing buffer to the displayed size: lower resolution when shrunk, full sharpness when grown back.',
       outfitSwitches: 'Outfit switches',
       chestClothes: 'Chest clothing', chestClothesNote: 'Keep her chest clothing on in every pose.',
       steelBasin: 'Steel basin', steelBasinNote: 'Keep the big steel basin on.',
@@ -535,6 +538,7 @@ import { formatHistoryTime, messageHistoryText, pushBubbleHistory } from './bubb
       lastFitBox = boxSize()
       try { fitLive2d() } catch (error) { fallbackLive2d(error) }
     }
+    syncLive2dResolution()
     const info = state.status && state.status.live2d ? state.status.live2d : null
     const key = info && info.coreUrl && info.modelUrl ? `${info.coreUrl}|${info.modelUrl}` : ''
     if (key !== live2d.key) {
@@ -637,6 +641,7 @@ import { formatHistoryTime, messageHistoryText, pushBubbleHistory } from './bubb
       lastFitBox = size
       try { fitLive2d() } catch (error) { fallbackLive2d(error) }
     }
+    syncLive2dResolution()
     lastHit = ''
     syncLayout()
   }
@@ -890,6 +895,7 @@ import { formatHistoryTime, messageHistoryText, pushBubbleHistory } from './bubb
       const maxSize = gl.getParameter(gl.MAX_TEXTURE_SIZE)
       masks.setClippingMaskBufferSize(Math.min(2048, maxSize))
     }
+    applyModelTextureFiltering(model)
     app.stage.addChild(model)
     const internal = model.internalModel
     // The bundled Cubism breath table sways the head by ±7.5° / ±4° / ±5° — far too much for a pet that
@@ -910,6 +916,8 @@ import { formatHistoryTime, messageHistoryText, pushBubbleHistory } from './bubb
       lastPhysics = now
       updatePetPhysics(internal, dt)
     })
+    document.addEventListener('visibilitychange', () => syncLive2dResolution())
+    window.addEventListener('resize', () => syncLive2dResolution())
     // After physics and pose, before the draw: the only place a head offset survives this rig.
     // Body cues are written in the same place so a gesture is not overwritten by the rig's own pose.
     let lastBody = performance.now()
@@ -966,6 +974,85 @@ import { formatHistoryTime, messageHistoryText, pushBubbleHistory } from './bubb
     live2d.error = String(error?.message || error)
     showSprite()
     renderPanel()
+  }
+
+  /**
+   * Trilinear sampling for the model's own textures. The Cubism assets ship as
+   * large images that are sampled far below their native size once the pet is
+   * shrunk; without mipmaps that minification aliases and shimmers. Only the
+   * already-loaded textures are touched, and anything unrecognised is left alone.
+   */
+  function applyModelTextureFiltering(model) {
+    try {
+      const internal = model?.internalModel
+      const drawables = internal?.coreModel?.getDrawableIDs?.() ?? []
+      const textures = new Set()
+      const renderer = internal?.renderer
+      for (const id of drawables) {
+        const textureId = renderer?.getTextureNo?.(id) ?? renderer?.getTexture?.(id)
+        const texture = textureId?.texture ?? textureId
+        const base = texture?.baseTexture ?? texture
+        if (base && typeof base === 'object') textures.add(base)
+      }
+      const adjusted = applyTextureFiltering([...textures])
+      if (adjusted) report('info', `live2d textures: mipmaps enabled on ${adjusted} texture(s)`)
+    } catch (error) {
+      report('warn', `live2d texture filtering skipped: ${error?.message || error}`)
+    }
+  }
+
+  /** How long a smaller buffer must be the target before it is applied. */
+  const BUFFER_SHRINK_MS = 600
+  const bufferStep = { size: CANVAS, pendingSince: null }
+  let bufferTimer = 0
+
+  /**
+   * Resize the drawing buffer to the currently displayed pet size. Growing is
+   * immediate; shrinking waits out the debounce so a resize drag does not
+   * re-allocate the buffer on every frame. The CSS box and the logical
+   * coordinate space (CANVAS) never change — only the backing pixels do.
+   */
+  function syncLive2dResolution() {
+    const app = live2d.app
+    if (!dynamicResolutionEnabled(cfg, app)) {
+      bufferStep.size = CANVAS
+      bufferStep.pendingSince = null
+      clearTimeout(bufferTimer)
+      return
+    }
+    const dpr = clamp(Number(window.devicePixelRatio) || 1, 1, 4)
+    const target = steppedBufferSize(boxSize(), dpr, CANVAS)
+    const now = performance.now()
+    const step = resolveBufferStep(bufferStep, target, now, BUFFER_SHRINK_MS)
+    bufferStep.size = step.size
+    bufferStep.pendingSince = step.pendingSince
+    clearTimeout(bufferTimer)
+    if (step.changed) {
+      applyBufferSize(step.size)
+    } else if (step.pendingSince !== null) {
+      const wait = Math.max(0, BUFFER_SHRINK_MS - (now - step.pendingSince))
+      bufferTimer = setTimeout(syncLive2dResolution, wait + 16)
+    }
+  }
+
+  function applyBufferSize(size) {
+    const app = live2d.app
+    if (!app?.renderer) return
+    const next = Math.round(size)
+    // The drawing buffer is `screen * resolution`; compare in logical units so a
+    // shrink that lands on the current size is a no-op in either mode.
+    const current = Math.round(app.renderer.height / (app.renderer.resolution || 1))
+    if (!(next > 0) || next === current) return
+    try {
+      // Keep the resolution at 1 and match the logical space exactly; the
+      // pixel ratio is carried by the buffer size itself.
+      app.renderer.resolution = 1
+      app.renderer.resize(next, next)
+      app.screen?.set?.(next, next)
+      report('info', `live2d buffer ${next}px for displayed ${Math.round(boxSize())}px @${window.devicePixelRatio || 1}x`)
+    } catch (error) {
+      report('warn', `live2d buffer resize skipped: ${error?.message || error}`)
+    }
   }
 
   /**
@@ -3711,6 +3798,9 @@ import { formatHistoryTime, messageHistoryText, pushBubbleHistory } from './bubb
     const maskBox = checkbox(l2d.touchMask !== false, value => save({ live2d: { touchMask: value } }))
     maskBox.checked = l2d.touchMask !== false
     push(row(t('touchMask'), maskBox, t('touchMaskNote')))
+    const dynamicBox = checkbox(l2d.dynamicResolution !== false, value => save({ live2d: { dynamicResolution: value } }))
+    dynamicBox.checked = l2d.dynamicResolution !== false
+    push(row(t('dynamicResolution'), dynamicBox, t('dynamicResolutionNote')))
     // Outfit switches for this rig's own items (Clothes3 / key10 / Clothes1): each keeps
     // its item on in every pose while enabled; models without the parameter ignore them.
     section('model', t('outfitSwitches'))
