@@ -374,7 +374,7 @@ import { formatHistoryTime, messageHistoryText, pushBubbleHistory } from './bubb
         gaze.movedAt = gaze.at
       }
     } else if (data.t === 'drag-motion') {
-      const limit = Number(cfg.physics?.swayAmount ?? 9)
+      const limit = Number(cfg.physics?.swayAmount ?? 0)
       sway.target = clamp(-data.x * 0.55, -limit, limit)
       sway.lastInput = performance.now()
     } else if (data.t === 'drag-end') {
@@ -548,9 +548,9 @@ import { formatHistoryTime, messageHistoryText, pushBubbleHistory } from './bubb
     const align = style.align === 'left' || style.align === 'right' ? style.align : 'center'
     bubbleStyle.left = align === 'center' ? '50%' : `${Number(style.offsetX) || 0}px`
     bubbleStyle.right = align === 'right' ? `${Number(style.offsetX) || 0}px` : ''
-    bubbleStyle.top = `${Number(style.offsetY) || 0}px`
+    bubbleStyle.top = `${Number(style.offsetY ?? 146) || 0}px`
     bubbleStyle.transform = align === 'center' ? 'translateX(-50%)' : ''
-    bubbleStyle.fontSize = `${clamp(Number(style.fontSize) || 13, 9, 32)}px`
+    bubbleStyle.fontSize = `${clamp(Number(style.fontSize) || 14, 9, 32)}px`
     bubbleStyle.fontFamily = style.fontFamily || ''
     bubbleStyle.color = style.color || ''
     bubbleStyle.background = style.background || ''
@@ -945,7 +945,7 @@ import { formatHistoryTime, messageHistoryText, pushBubbleHistory } from './bubb
       if (!live2d.model) return
       try {
         const core = live2d.model.internalModel.coreModel
-        const mouth = clamp(Number(cfg.physics?.mouthAmp ?? 0.45), 0, 1)
+        const mouth = clamp(Number(cfg.physics?.mouthAmp ?? 0.65), 0, 1)
         core.setParameterValueById('ParamMouthOpenY', talking ? mouthLevel * mouth : 0)
       } catch {}
     })
@@ -1084,7 +1084,7 @@ import { formatHistoryTime, messageHistoryText, pushBubbleHistory } from './bubb
     const box = live2d.box
     // Only a pointer that is still moving holds her attention. Two seconds after the last movement
     // the target drops back to straight ahead, and the existing ease takes her there.
-    const strength = clamp(Number(cfg.physics?.gaze ?? 1), 0, 2)
+    const strength = clamp(Number(cfg.physics?.gaze ?? 0.4), 0, 2)
     const awake = performance.now() - gaze.movedAt < GAZE_IDLE_MS
     if (enabled && strength > 0 && box && gaze.cursor && !press && awake) {
       const rect = els.wrap.getBoundingClientRect()
@@ -1094,7 +1094,7 @@ import { formatHistoryTime, messageHistoryText, pushBubbleHistory } from './bubb
       const reach = Math.max(180, box.height * 0.85)
       const proximity = clamp((reach - distance) / (reach * 0.4), 0, 1)
       // `gaze` is the eye tracking, `headFollow` the head share: 1 → ±4° yaw, 0 keeps the head still.
-      const headFollow = clamp(Number(cfg.physics?.headFollow ?? 1), 0, 6)
+      const headFollow = clamp(Number(cfg.physics?.headFollow ?? 4.4), 0, 6)
       const lookX = clamp(dx / 105, -1, 1) * proximity
       const lookY = clamp(-dy / 105, -1, 1) * proximity
       x = lookX * 4 * headFollow
@@ -1311,7 +1311,7 @@ import { formatHistoryTime, messageHistoryText, pushBubbleHistory } from './bubb
   // second instead, so a parked pointer keeps her attention and a distant one still releases it.
   window.setInterval(() => {
     if (!cfg || panelOpen || press || !live2d.model) return
-    if (clamp(Number(cfg.physics?.gaze ?? 1), 0, 2) <= 0) return
+    if (clamp(Number(cfg.physics?.gaze ?? 0.4), 0, 2) <= 0) return
     sendHost({ t: 'cursor-query' })
   }, 400)
 
@@ -1354,13 +1354,13 @@ import { formatHistoryTime, messageHistoryText, pushBubbleHistory } from './bubb
     const tuning = cfg.physics || {}
     const target = performance.now() - sway.lastInput < 80 ? sway.target : 0
     // Underdamped spring: acceleration follows the drag, then overshoots on release.
-    sway.velocity += (Number(tuning.swayStiffness ?? 115) * (target - sway.angle) - Number(tuning.swayDamping ?? 12) * sway.velocity) * dt
+    sway.velocity += (Number(tuning.swayStiffness ?? 100) * (target - sway.angle) - Number(tuning.swayDamping ?? 9) * sway.velocity) * dt
     sway.angle += sway.velocity * dt
     const core = internal.coreModel
     const idle = internal.motionManager.state.currentPriority <= window.PIXI.live2d.MotionPriority.IDLE
     // Ease the sway in and out instead of switching it, or every gesture starts with a visible jump.
     sway.settle += ((idle ? 1 : 0) - sway.settle) * Math.min(1, dt * 2.5)
-    const amount = Number(tuning.idleSway ?? 1) * sway.settle
+    const amount = Number(tuning.idleSway ?? 0.4) * sway.settle
     for (const channel of idleSwayChannels) {
       core.addParameterValueById(channel.id, amount * channel.amplitude * Math.sin((sway.time * 2 * Math.PI) / channel.period + channel.phase))
     }
@@ -1370,7 +1370,7 @@ import { formatHistoryTime, messageHistoryText, pushBubbleHistory } from './bubb
     core.addParameterValueById('PositionX', sway.angle * 0.45 + amount * 0.35 * Math.sin((sway.time * 2 * Math.PI) / 11.3))
     // The rig's built-in breath already writes ParamBreath; this is only a gentle extra push so the
     // chest keeps lifting when the model is still. Keep it small or the breathing doubles.
-    core.addParameterValueById('ParamBreath', amount * 0.03 * Number(tuning.breath ?? 1) * Math.sin(sway.time * 1.5))
+    core.addParameterValueById('ParamBreath', amount * 0.03 * Number(tuning.breath ?? 3.9) * Math.sin(sway.time * 1.5))
     // Every pose keeps her chest clothing on (`Exp3/胸口衣服` is just Clothes3 = 1). Only corrected when
     // something actually moved it, so a future outfit toggle is not fought every single frame.
     if (cfg?.live2d?.chestClothes !== false && live2d.chestIndex >= 0 && core.getParameterValueById('Clothes3') !== 1) {
@@ -3548,11 +3548,11 @@ import { formatHistoryTime, messageHistoryText, pushBubbleHistory } from './bubb
     push(row(t('bubbleOffsetX'), range(speechPlace.offsetX ?? 0, -400, 400, 1, value => save({ bubble: { speech: { offsetX: value } } }))))
     push(row(t('bubbleOffsetY'), range(speechPlace.offsetY ?? 0, -400, 400, 1, value => save({ bubble: { speech: { offsetY: value } } }))))
     section('bubble', t('sBubbleIn'))
-    push(row(t('bubbleAnchor'), range(voicePlace.anchor ?? 0.55, -0.5, 1.5, 0.01, value => save({ bubble: { voice: { anchor: value } } })), t('bubbleAnchorNote')))
+    push(row(t('bubbleAnchor'), range(voicePlace.anchor ?? 0.64, -0.5, 1.5, 0.01, value => save({ bubble: { voice: { anchor: value } } })), t('bubbleAnchorNote')))
     push(row(t('bubbleOffsetX'), range(voicePlace.offsetX ?? 0, -400, 400, 1, value => save({ bubble: { voice: { offsetX: value } } }))))
     push(row(t('bubbleOffsetY'), range(voicePlace.offsetY ?? 0, -400, 400, 1, value => save({ bubble: { voice: { offsetY: value } } }))))
-    push(row(t('bubbleVoiceMaxChars'), el('input', { type: 'number', min: 20, max: 2000, value: voicePlace.maxChars ?? 100, onchange: event => save({ bubble: { voice: { maxChars: Number(event.target.value) } } }) })))
-    push(row(t('bubbleFontSize'), range(bubble.fontSize ?? 13, 9, 32, 0.5, value => save({ bubble: { fontSize: value } }))))
+    push(row(t('bubbleVoiceMaxChars'), el('input', { type: 'number', min: 20, max: 2000, value: voicePlace.maxChars ?? 300, onchange: event => save({ bubble: { voice: { maxChars: Number(event.target.value) } } }) })))
+    push(row(t('bubbleFontSize'), range(bubble.fontSize ?? 14, 9, 32, 0.5, value => save({ bubble: { fontSize: value } }))))
     const fonts = [
       { value: '', label: t('fontDefault') },
       { value: '"Microsoft YaHei UI", "Microsoft YaHei", sans-serif', label: '微软雅黑' },
@@ -3725,7 +3725,7 @@ import { formatHistoryTime, messageHistoryText, pushBubbleHistory } from './bubb
     push(row(t('longSkirt'), skirtBox, t('longSkirtNote')))
     // Body type as a three-way segmented switch (Clothes2 = 0 / 0.4 / 1).
     const bodyTypeOption = (value, labelKey) => {
-      const selected = (l2d.bodyType || 'default') === value
+      const selected = (l2d.bodyType || 'type2') === value
       const button = el('button', {
         type: 'button', class: selected ? 'primary' : '', text: t(labelKey),
         onclick: () => { if (!selected) save({ live2d: { bodyType: value } }) },
@@ -3740,14 +3740,14 @@ import { formatHistoryTime, messageHistoryText, pushBubbleHistory } from './bubb
     // Physics
     const physics = cfg.physics || {}
     section('model', t('sPhysics'))
-    push(row(t('physSway'), range(physics.swayAmount ?? 9, 0, 30, 0.5, value => save({ physics: { swayAmount: value } }))))
-    push(row(t('physStiffness'), range(physics.swayStiffness ?? 115, 40, 260, 5, value => save({ physics: { swayStiffness: value } }))))
-    push(row(t('physDamping'), range(physics.swayDamping ?? 12, 4, 30, 1, value => save({ physics: { swayDamping: value } }))))
-    push(row(t('physBreath'), range(physics.breath ?? 1, 0, 6, 0.1, value => save({ physics: { breath: value } }))))
-    push(row(t('physDrift'), range(physics.idleSway ?? 1, 0, 3, 0.1, value => save({ physics: { idleSway: value } }))))
-    push(row(t('physGaze'), range(physics.gaze ?? 1, 0, 6, 0.1, value => save({ physics: { gaze: value } }))))
-    push(row(t('physHeadFollow'), range(physics.headFollow ?? 1, 0, 6, 0.1, value => save({ physics: { headFollow: value } }))))
-    push(row(t('physMouth'), range(physics.mouthAmp ?? 0.45, 0, 1, 0.05, value => save({ physics: { mouthAmp: value } }))))
+    push(row(t('physSway'), range(physics.swayAmount ?? 0, 0, 30, 0.5, value => save({ physics: { swayAmount: value } }))))
+    push(row(t('physStiffness'), range(physics.swayStiffness ?? 100, 40, 260, 5, value => save({ physics: { swayStiffness: value } }))))
+    push(row(t('physDamping'), range(physics.swayDamping ?? 9, 4, 30, 1, value => save({ physics: { swayDamping: value } }))))
+    push(row(t('physBreath'), range(physics.breath ?? 3.9, 0, 6, 0.1, value => save({ physics: { breath: value } }))))
+    push(row(t('physDrift'), range(physics.idleSway ?? 0.4, 0, 3, 0.1, value => save({ physics: { idleSway: value } }))))
+    push(row(t('physGaze'), range(physics.gaze ?? 0.4, 0, 6, 0.1, value => save({ physics: { gaze: value } }))))
+    push(row(t('physHeadFollow'), range(physics.headFollow ?? 4.4, 0, 6, 0.1, value => save({ physics: { headFollow: value } }))))
+    push(row(t('physMouth'), range(physics.mouthAmp ?? 0.65, 0, 1, 0.05, value => save({ physics: { mouthAmp: value } }))))
 
     // Speech input
     section('voice', t('sVoiceInput'))
