@@ -1901,9 +1901,11 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     node.style.transform = 'none'
     if (kind === 'speech') {
       // Dialogue tail below the card, aimed at the centre of the model top.
+      // The tail is a stage-level sibling now, so its left is in window
+      // coordinates (model centre), not relative to the card.
       const cardRect = node.getBoundingClientRect()
       const modelCentre = modelBox.left + modelBox.width / 2
-      const tail = clamp(modelCentre - cardRect.left - 6, 8, Math.max(8, node.offsetWidth - 20))
+      const tail = clamp(modelCentre - 6, 8, Math.max(8, window.innerWidth - 20))
       const showTail = placed.above
       els.bubbleTail.style.left = `${tail}px`
       els.bubbleTail.style.marginLeft = '0px'
