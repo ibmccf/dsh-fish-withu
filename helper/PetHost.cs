@@ -217,18 +217,16 @@ namespace DshDesktopPet
                 MaxWidth = maxWidth,
                 Child = _row,
             };
-            // Small downward dialogue tail centred under the card. It is part of
-            // this window (not a separate HWND), pointing at the model below.
+            // Downward dialogue tail centred under the card. Solid (no stroke
+            // path to vanish on the model's light headband), slightly overlapping
+            // the card edge so it reads as one bubble pointing at her.
             _tail = new System.Windows.Shapes.Polygon
             {
-                Points = new PointCollection(new[] { new Point(0, 0), new Point(14, 0), new Point(7, 9) }),
+                Points = new PointCollection(new[] { new Point(0, 0), new Point(16, 0), new Point(8, 11) }),
                 Fill = DefaultSurface,
-                Stroke = DefaultBorder,
-                StrokeThickness = 1.5,
-                StrokeLineJoin = PenLineJoin.Round,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Top,
-                Margin = new Thickness(0, -1.5, 0, 0),
+                Margin = new Thickness(0, -2, 0, 0),
                 Visibility = Visibility.Collapsed,
             };
             var host = new Grid();
