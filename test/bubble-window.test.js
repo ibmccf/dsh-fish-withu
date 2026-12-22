@@ -6,6 +6,7 @@ import {
   clampBubbleTop,
   headroomScaleMax,
   inWindowBubblePlacement,
+  speechTailLeft,
   windowSizeForBox,
 } from '../assets/bubble-window.js'
 
@@ -48,4 +49,12 @@ test('clampBubbleTop keeps the bubble inside short windows', () => {
   assert.equal(clampBubbleTop(-20, 50, 400), 0)
   assert.equal(clampBubbleTop(390, 50, 400), 350)
   assert.equal(clampBubbleTop(600, 700, 400), 0)
+})
+
+test('speech tail is centred on the model but never leaves the card bottom', () => {
+  assert.equal(speechTailLeft({ cardLeft: 100, cardWidth: 200, modelCentre: 240 }), 234)
+  // Model far to the left: tail stays inset inside the card.
+  assert.equal(speechTailLeft({ cardLeft: 100, cardWidth: 200, modelCentre: 0 }), 108)
+  // Model far to the right: same clamp on the other side.
+  assert.equal(speechTailLeft({ cardLeft: 100, cardWidth: 200, modelCentre: 900 }), 280)
 })

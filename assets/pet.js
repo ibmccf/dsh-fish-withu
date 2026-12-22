@@ -23,7 +23,7 @@ import { LIVE2D_CANVAS, applyTextureFiltering, bufferResolution, dynamicResoluti
 import { overlayPetBox } from './overlay-layout.js'
 import { copyTextToClipboard } from './clipboard.js'
 import { uploadHostAudio, wavFromSamples } from './host-speech.js'
-import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubblePlacement, windowSizeForBox } from './bubble-window.js'
+import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubblePlacement, speechTailLeft, windowSizeForBox } from './bubble-window.js'
 
 (() => {
   'use strict'
@@ -1900,18 +1900,18 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     node.style.top = `${clampBubbleTop(placed.top, node.offsetHeight, window.innerHeight)}px`
     node.style.transform = 'none'
     if (kind === 'speech') {
-      // Dialogue tail below the card, aimed at the centre of the model top.
-      // The tail is a stage-level sibling now, so its left is in window
-      // coordinates (model centre), not relative to the card.
+      // Dialogue tail below the card, centred under it and aimed at the model.
+      // Always shown with the speech bubble — the old `anchor <= 0.02` gate hid
+      // it whenever the user nudged the anchor (e.g. 0.04) even though the
+      // bubble still sits above her head.
       const cardRect = node.getBoundingClientRect()
       const modelCentre = modelBox.left + modelBox.width / 2
-      const tail = clamp(modelCentre - 6, 8, Math.max(8, window.innerWidth - 20))
-      const showTail = placed.above
-      els.bubbleTail.style.left = `${tail}px`
+      const tailLeft = speechTailLeft({ cardLeft: cardRect.left, cardWidth: cardRect.width, modelCentre })
+      els.bubbleTail.style.left = `${tailLeft}px`
       els.bubbleTail.style.marginLeft = '0px'
-      els.bubbleTail.style.top = `${cardRect.bottom - 4}px`
-      els.bubbleTail.style.display = showTail ? '' : 'none'
-      els.bubbleTail.classList.toggle('hidden', !showTail)
+      els.bubbleTail.style.top = `${Math.min(window.innerHeight - 8, cardRect.bottom - 4)}px`
+      els.bubbleTail.style.display = ''
+      els.bubbleTail.classList.remove('hidden')
     }
   }
 
