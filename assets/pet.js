@@ -40,7 +40,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
   const bridge = window.chrome && window.chrome.webview ? window.chrome.webview : null
   const $ = id => document.getElementById(id)
   const els = {
-    wrap: $('pet-wrap'), sprite: $('sprite'), canvas: $('live2d'), bubble: $('bubble'),
+    wrap: $('pet-wrap'), sprite: $('sprite'), canvas: $('live2d'), bubble: $('bubble-card'),
     bubbleText: $('bubble-text'), bubbleMore: $('bubble-more'), bubbleTail: $('bubble-tail'), menu: $('menu'), panel: $('panel'),
     voiceBubble: $('voice-bubble'), voiceBubbleText: $('voice-bubble-text'),
     thinking: $('thinking'), thinkingText: $('thinking-text'),
@@ -491,12 +491,18 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     if (overlayWindow) applyOverlayBubbles(next?.overlayBubbles)
   }
 
+  /** Hide the speech tail whenever the speech card itself is hidden. */
+  function hideSpeechTail() {
+    if (els.bubbleTail) els.bubbleTail.classList.add('hidden')
+  }
+
   /** Hide one overlay bubble (kind: 'speech' | 'voice'). */
   function hideOverlayBubble(kind) {
     const voice = kind === 'voice'
     const box = voice ? els.voiceBubble : els.bubble
     const textNode = voice ? els.voiceBubbleText : els.bubbleText
     box.classList.add('hidden')
+    if (!voice) hideSpeechTail()
     textNode.textContent = ''
   }
 
@@ -528,6 +534,19 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     if (textNode.textContent !== data.text) textNode.textContent = data.text
     if (!voice) els.bubbleMore.classList.add('hidden')
     box.classList.remove('hidden')
+    if (!voice) {
+      // Overlay bubbles sit at the top of the browser source; mirror the tail
+      // under the card so it reads as a dialogue bubble there too.
+      requestAnimationFrame(() => {
+        if (box.classList.contains('hidden')) return
+        const rect = box.getBoundingClientRect()
+        els.bubbleTail.style.left = `${rect.left + rect.width / 2 - 6}px`
+        els.bubbleTail.style.marginLeft = '0px'
+        els.bubbleTail.style.top = `${rect.bottom - 4}px`
+        els.bubbleTail.style.display = ''
+        els.bubbleTail.classList.remove('hidden')
+      })
+    }
   }
 
   // ---- "思考中...." ---------------------------------------------------------
@@ -654,6 +673,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
         els.bubble.classList.remove('in-window')
         els.voiceBubble.classList.remove('in-window')
         els.bubble.classList.add('hidden')
+        hideSpeechTail()
         els.voiceBubble.classList.add('hidden')
         if (shownBubbles.speech) hostBubble('speech', shownBubbles.speech, true)
         if (shownBubbles.voice) hostBubble('voice', shownBubbles.voice, true, shownBubbles.wave)
@@ -1879,7 +1899,18 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     node.style.left = `${placed.left}px`
     node.style.top = `${clampBubbleTop(placed.top, node.offsetHeight, window.innerHeight)}px`
     node.style.transform = 'none'
-    if (placed.above && kind === 'speech') els.bubbleTail.style.left = `${clamp(placed.left + node.offsetWidth / 2 - placed.left, 14, Math.max(14, node.offsetWidth - 14))}px`
+    if (kind === 'speech') {
+      // Dialogue tail below the card, aimed at the centre of the model top.
+      const cardRect = node.getBoundingClientRect()
+      const modelCentre = modelBox.left + modelBox.width / 2
+      const tail = clamp(modelCentre - cardRect.left - 6, 8, Math.max(8, node.offsetWidth - 20))
+      const showTail = placed.above
+      els.bubbleTail.style.left = `${tail}px`
+      els.bubbleTail.style.marginLeft = '0px'
+      els.bubbleTail.style.top = `${cardRect.bottom - 4}px`
+      els.bubbleTail.style.display = showTail ? '' : 'none'
+      els.bubbleTail.classList.toggle('hidden', !showTail)
+    }
   }
 
   /** Show/hide the in-window bubbles from what is currently on screen; used on mode switches. */
@@ -1891,7 +1922,10 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       els.bubbleText.textContent = shownBubbles.speech
       els.bubble.classList.remove('hidden')
       placeInWindowBubble('speech')
-    } else els.bubble.classList.add('hidden')
+    } else {
+      els.bubble.classList.add('hidden')
+      hideSpeechTail()
+    }
     if (shownBubbles.voice) {
       els.voiceBubbleText.textContent = shownBubbles.voice
       els.voiceBubble.classList.remove('hidden')
@@ -1949,6 +1983,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       const textNode = kind === 'voice' ? els.voiceBubbleText : els.bubbleText
       if (visible === false || !text) {
         node.classList.add('hidden')
+        if (kind === 'speech') hideSpeechTail()
         textNode.textContent = ''
       } else {
         node.classList.add('in-window')
@@ -2029,8 +2064,10 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
   }
 
   function showBubble(text, remaining) {
-    if (remaining > 0) { els.bubbleMore.textContent = t('queued', { n: remaining }); els.bubbleMore.classList.remove('hidden') }
-    else els.bubbleMore.classList.add('hidden')
+    // The "还有 N 段" queue hint stays out of the visible bubble (and OBS captures):
+    // the next chunk simply follows; the queue itself is still tracked internally.
+    els.bubbleMore.classList.add('hidden')
+    els.bubbleMore.textContent = ''
     els.bubble.title = t('clickHint')
     if (!bridge || bubblesInWindow()) els.bubble.classList.remove('hidden')
     setBubbleText(text)
@@ -2046,6 +2083,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     clearBody(true)
     hostBubble('speech', '', false)
     els.bubble.classList.add('hidden')
+    hideSpeechTail()
     lastHit = ''
     syncLayout()
   }

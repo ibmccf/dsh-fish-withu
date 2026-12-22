@@ -129,7 +129,9 @@ body.talking .pet-mouth-open { opacity: 1; animation: pet-talk 170ms ease-in-out
 }
 
 /* ---- speech bubble ------------------------------------------------------ */
-#bubble {
+/* The visible card and its downward tail live in sibling layers: the card can
+   scroll long text without ever clipping the tail that hangs below it. */
+#bubble-card {
   position: absolute;
   left: 50%;
   top: 12px;
@@ -152,16 +154,16 @@ body.talking .pet-mouth-open { opacity: 1; animation: pet-talk 170ms ease-in-out
   scrollbar-width: none;
   z-index: 4;
 }
-#bubble::-webkit-scrollbar { width: 0; height: 0; }
+#bubble-card::-webkit-scrollbar { width: 0; height: 0; }
 @keyframes pop {
   from { transform: scale(0.9) translateY(6px); opacity: 0; }
   to   { transform: scale(1) translateY(0); opacity: 1; }
 }
 #bubble-text { white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere; }
-#bubble-more { margin-top: 4px; font-size: 11px; color: var(--ink-soft); }
+#bubble-more { display: none !important; }
 #bubble-tail {
   position: absolute;
-  bottom: -7px;
+  top: calc(100% - 4px);
   left: 50%;
   width: 12px;
   height: 12px;
@@ -170,12 +172,14 @@ body.talking .pet-mouth-open { opacity: 1; animation: pet-talk 170ms ease-in-out
   border-right: 1px solid var(--line);
   border-bottom: 1px solid var(--line);
   transform: rotate(45deg);
+  pointer-events: none;
+  z-index: 5;
 }
 
 /* In-window bubbles: positioned by placeInWindowBubble from the model anchor.
    The speech bubble grows upward into the reserved strip (and may cover the top
    of the model when long); the chest bubble is centred on the voice anchor. */
-#bubble.in-window, #voice-bubble.in-window {
+#bubble.in-window, #bubble-card.in-window, #voice-bubble.in-window {
   left: 0;
   top: 0;
   transform: none;
@@ -302,7 +306,7 @@ body.talking .pet-mouth-open { opacity: 1; animation: pet-talk 170ms ease-in-out
    hidden, so the list simply fills the frame and follows the window's size. The native title
    bar already names the window and closes it, so the in-page title row is dropped there; it
    stays in the plain-browser fallback, which has no title bar of its own. */
-.history-view #pet-wrap, .history-view #bubble, .history-view #menu { display: none; }
+.history-view #pet-wrap, .history-view #bubble-card, .history-view #bubble-tail, .history-view #menu { display: none; }
 .history-view .history-head { display: none; }
 .history-view #history {
   inset: 0;
@@ -522,4 +526,4 @@ fieldset.collapse-body:disabled { opacity: 0.55; }
 .overlay-view #panel,
 .overlay-view #history { display: none !important; }
 .overlay-view #stage { pointer-events: none; }
-.overlay-view #bubble { top: 12px; max-height: 55%; animation: none; }
+.overlay-view #bubble-card { top: 12px; max-height: 55%; animation: none; }
