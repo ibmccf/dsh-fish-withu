@@ -22,6 +22,7 @@ import { formatHistoryTime, messageHistoryText, pushBubbleHistory } from './bubb
 import { LIVE2D_CANVAS, applyTextureFiltering, bufferResolution, dynamicResolutionEnabled, fullBufferSize, normalizeDpr, resolveBufferStep, steppedBufferSize } from './live2d-resolution.js'
 import { overlayPetBox } from './overlay-layout.js'
 import { copyTextToClipboard } from './clipboard.js'
+import { uploadHostAudio, wavFromSamples } from './host-speech.js'
 
 (() => {
   'use strict'
@@ -299,6 +300,8 @@ import { copyTextToClipboard } from './clipboard.js'
   let audioContext = null
   let speechWaiters = new Map()
   let folderWaiters = new Map()
+  // Pending `speech-start` notifications from the native host, keyed by clip id.
+  let speechStartWaiters = new Map()
   let idCounter = 0
   const live2d = { key: '', app: null, model: null, visible: null, box: null, error: '', chestIndex: -1, basinIndex: -1, skirtIndex: -1, bodyIndex: -1, basinForced: false, skirtForced: false, gesture: false, parts: null }
   // One listener for the page: a resize changes the pet box, and a DPR change
@@ -362,6 +365,9 @@ import { copyTextToClipboard } from './clipboard.js'
     if (data.t === 'speech-end') {
       const waiter = speechWaiters.get(data.id)
       if (waiter) { speechWaiters.delete(data.id); waiter(data.ok !== false) }
+    } else if (data.t === 'speech-start') {
+      const waiter = speechStartWaiters.get(data.id)
+      if (waiter) { speechStartWaiters.delete(data.id); waiter(true) }
     } else if (data.t === 'host-info') {
       hostView = {
         w: Number(data.w) || 0, h: Number(data.h) || 0,
@@ -1952,6 +1958,100 @@ import { copyTextToClipboard } from './clipboard.js'
     })
   }
 
+  /** Wait for the native host to report that a clip has actually started sounding. */
+  function waitSpeechStart(id, timeoutMs) {
+    if (!bridge) return Promise.resolve(false)
+    return new Promise(resolve => {
+      const finish = ok => { clearTimeout(timer); speechStartWaiters.delete(id); resolve(ok === true) }
+      const timer = setTimeout(() => finish(false), timeoutMs)
+      speechStartWaiters.set(id, finish)
+    })
+  }
+
+  /**
+   * Loudness-normalise a decoded clip the way the Web Audio gain stage does, so the
+   * host-played WAV sounds at the same level the page would have produced.
+   */
+  function hostClipGain(audioBuffer, volume) {
+    let squares = 0
+    let count = 0
+    for (let channel = 0; channel < audioBuffer.numberOfChannels; channel++) {
+      const data = audioBuffer.getChannelData(channel)
+      for (let i = 0; i < data.length; i += 4) {
+        const value = data[i]
+        squares += value * value
+        count++
+      }
+    }
+    const rms = Math.sqrt(squares / Math.max(1, count))
+    return clamp(rms > 1e-5 ? clamp(0.16 / rms, 1, 12) * volume : volume, 0, 12)
+  }
+
+  /**
+   * Play a decoded clip through PetHost.exe and drive the mouth from its own envelope.
+   * Returns null when the host path is unavailable or fails, so the caller can fall back
+   * to Web Audio playback in the page.
+   */
+  async function playHostSpeech(audioBuffer, volume, { onProgress, onStart, signal } = {}) {
+    if (!bridge) return null
+    signal?.throwIfAborted()
+    const channels = []
+    for (let channel = 0; channel < audioBuffer.numberOfChannels; channel++) channels.push(audioBuffer.getChannelData(channel))
+    channels.rate = audioBuffer.sampleRate
+    const blob = wavFromSamples(channels, hostClipGain(audioBuffer, volume))
+    let file
+    try {
+      file = await uploadHostAudio(blob, { token, signal })
+    } catch {
+      return null
+    }
+
+    const id = `h${++idCounter}`
+    const mouth = voiceLevels(audioBuffer)
+    mouth.startedAt = 0
+    audioMouth = mouth
+    const started = waitSpeechStart(id, 4000)
+    const ended = waitSpeech(id, Math.max(8000, (audioBuffer.duration + 30) * 1000))
+    const abort = () => {
+      sendHost({ t: 'stop-audio' })
+      if (audioMouth === mouth) { audioMouth = null; mouthLevel = 0 }
+    }
+    signal?.addEventListener('abort', abort, { once: true })
+    let sent = false
+    try {
+      sent = sendHost({ t: 'play-audio', id, file })
+      if (!sent) return null
+      const began = await Promise.race([started, ended.then(() => false)])
+      // If the host ended the clip instantly (bad file), let the fallback try instead of
+      // silently swallowing the line; a real start means playback is under way.
+      if (!began) {
+        const ok = await ended
+        if (ok !== true) return null
+      }
+      mouth.startedAt = performance.now()
+      onStart?.()
+      const tick = () => {
+        if (audioMouth !== mouth) return
+        const elapsed = performance.now() - mouth.startedAt
+        onProgress?.(audioBuffer.duration, elapsed / 1000)
+        const index = Math.floor(elapsed / mouth.stepMs)
+        mouthLevel = index < mouth.frames.length ? mouth.frames[index] : 0
+        requestAnimationFrame(tick)
+      }
+      tick()
+      const ok = await ended
+      if (signal && !signal.aborted && ok !== true) return null
+      return audioBuffer.duration
+    } catch (error) {
+      if (signal?.aborted) throw error
+      return null
+    } finally {
+      signal?.removeEventListener('abort', abort)
+      if (audioMouth === mouth) { audioMouth = null; mouthLevel = 0 }
+      if (!sent) { speechWaiters.delete(id); speechStartWaiters.delete(id) }
+    }
+  }
+
   async function speakChunk(chunk, playback = {}) {
     const tts = cfg.tts || {}
     // What the voice reads may differ from what the bubble shows: `speech` keeps the sound markers
@@ -2117,6 +2217,12 @@ import { copyTextToClipboard } from './clipboard.js'
     const rms = Math.sqrt(squares / Math.max(1, count))
     const normalise = rms > 1e-5 ? clamp(0.16 / rms, 1, 12) : 1
     const gainValue = clamp(normalise * volume, 0, 12)
+
+    // Prefer the native host: OBS then captures the pet window's own process audio.
+    // Any failure (no bridge, upload error, host playback error) falls back to Web Audio.
+    const hostSeconds = await playHostSpeech(audioBuffer, volume, { onProgress, onStart, signal }).catch(() => null)
+    if (hostSeconds !== null) return hostSeconds
+    signal?.throwIfAborted()
 
     const source = context.createBufferSource()
     source.buffer = audioBuffer

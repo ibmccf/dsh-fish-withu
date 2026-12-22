@@ -116,3 +116,36 @@ test('overlay-url is reachable by both GET and POST with the token', async () =>
     await server.close()
   }
 })
+
+test('host-audio accepts a WAV upload and rejects non-WAV bodies and anonymous calls', async () => {
+  const { mkdtemp } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const dir = await mkdtemp(join(tmpdir(), 'fish-withu-host-audio-'))
+  const server = await createPetServer({
+    assetsDir: process.cwd(),
+    token: 't',
+    handlers: { state: () => ({}) },
+    log: () => {},
+    hostAudioDir: dir,
+  })
+  try {
+    const wav = Buffer.alloc(48)
+    wav.write('RIFF', 0, 'ascii')
+    wav.write('WAVE', 8, 'ascii')
+    const ok = await fetch(`${server.url}api/host-audio?token=t`, { method: 'POST', headers: { 'content-type': 'audio/wav' }, body: wav })
+    assert.equal(ok.status, 200)
+    const file = (await ok.json()).file
+    assert.ok(file.endsWith('.wav'))
+    const { stat } = await import('node:fs/promises')
+    assert.equal((await stat(file)).size, wav.length)
+
+    const bad = await fetch(`${server.url}api/host-audio?token=t`, { method: 'POST', headers: { 'content-type': 'audio/wav' }, body: Buffer.from('not a wav file at all........') })
+    assert.equal(bad.status, 400)
+
+    const anon = await fetch(`${server.url}api/host-audio`, { method: 'POST', headers: { 'content-type': 'audio/wav' }, body: wav })
+    assert.equal(anon.status, 401)
+  } finally {
+    await server.close()
+  }
+})

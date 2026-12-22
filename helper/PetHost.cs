@@ -404,6 +404,12 @@ namespace DshDesktopPet
         private readonly Brush _hitBrush = new SolidColorBrush(Color.FromArgb(1, 0, 0, 0));
         private readonly DispatcherTimer _topmostTimer;
         private readonly Dictionary<Prompt, string> _speechIds = new Dictionary<Prompt, string>();
+        private readonly object _audioLock = new object();
+        private System.Media.SoundPlayer _clipPlayer;
+        private System.Threading.Timer _clipTimer;
+        private string _clipFile;
+        private string _clipId;
+        private object _clipToken;
 
         private IntPtr _hwnd;
         private SpeechSynthesizer _synth;
@@ -524,7 +530,7 @@ namespace DshDesktopPet
                     switch (GetString(message, "t")) {
                         case "close-settings": window.Close(); break;
                         case "speak": _settingsSpeech = true; HandlePageMessage(message); break;
-                        case "hide": case "open-url": case "stop-speech": case "pick-folder": case "copy": HandlePageMessage(message); break;
+                        case "hide": case "open-url": case "stop-speech": case "pick-folder": case "copy": case "play-audio": case "stop-audio": HandlePageMessage(message); break;
                         // Dragging the size slider previews on her real window; the dialog is not the
                         // window, so it cannot do this itself.
                         case "resize": Resize(GetDouble(message, "w", Width), GetDouble(message, "h", Height)); break;
@@ -946,6 +952,7 @@ namespace DshDesktopPet
             try { if (_voiceBubble != null) _voiceBubble.Close(); } catch { }
             try { StopSpeech(); } catch { }
             try { if (_synth != null) _synth.Dispose(); } catch { }
+            try { StopAudio(); } catch { }
             try { _web.Dispose(); } catch { }
             Emit("closed", null);
         }
@@ -1685,6 +1692,141 @@ namespace DshDesktopPet
             _synth.SpeakAsyncCancelAll();
         }
 
+        // Clip playback through this process: OBS window/application audio capture keys off
+        // the window's process, so the page lets PetHost.exe play the decoded WAV instead.
+        private void PlayAudio(string id, string file)
+        {
+            if (string.IsNullOrEmpty(id) || string.IsNullOrEmpty(file)) return;
+            StopAudio();
+            string path;
+            try
+            {
+                path = Path.GetFullPath(file);
+                if (!File.Exists(path)) throw new FileNotFoundException("audio file missing", path);
+                byte[] head = new byte[44];
+                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    if (stream.Read(head, 0, head.Length) < head.Length) throw new InvalidDataException("audio file too short");
+                }
+                if (Encoding.ASCII.GetString(head, 0, 4) != "RIFF" || Encoding.ASCII.GetString(head, 8, 4) != "WAVE") throw new InvalidDataException("audio file is not WAV");
+            }
+            catch (Exception ex)
+            {
+                Emit("log", new Dictionary<string, object> { { "level", "warn" }, { "m", "host clip rejected: " + ex.Message } });
+                PostToPage(new Dictionary<string, object> { { "t", "speech-end" }, { "id", id }, { "ok", false }, { "error", ex.Message } });
+                return;
+            }
+            var token = new object();
+            double durationMs = WavDurationMs(path);
+            if (durationMs <= 0) durationMs = 1000;
+            System.Threading.Timer timer;
+            lock (_audioLock)
+            {
+                _clipId = id;
+                _clipFile = path;
+                _clipToken = token;
+                _clipPlayer = new System.Media.SoundPlayer();
+                _clipPlayer.SoundLocation = path;
+                _clipPlayer.Play();
+                timer = new System.Threading.Timer(delegate(object state) { FinishClip(token, true, null); }, null, TimeSpan.FromMilliseconds(durationMs + 250), Timeout.InfiniteTimeSpan);
+                _clipTimer = timer;
+            }
+            Emit("speech-start", new Dictionary<string, object> { { "id", id } });
+            PostToPage(new Dictionary<string, object> { { "t", "speech-start" }, { "id", id } });
+        }
+
+        private static double WavDurationMs(string path)
+        {
+            try
+            {
+                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+                using (var reader = new BinaryReader(stream))
+                {
+                    if (reader.ReadInt32() != 0x46464952) return 0;
+                    reader.ReadInt32();
+                    if (reader.ReadInt32() != 0x45564157) return 0;
+                    int channels = 0, rate = 0, bits = 0;
+                    long dataBytes = 0;
+                    while (stream.Position + 8 <= stream.Length)
+                    {
+                        string chunk = Encoding.ASCII.GetString(reader.ReadBytes(4));
+                        int size = reader.ReadInt32();
+                        if (size < 0) break;
+                        if (chunk == "fmt ")
+                        {
+                            reader.ReadBytes(2);
+                            channels = reader.ReadInt16();
+                            rate = reader.ReadInt32();
+                            reader.ReadBytes(6);
+                            bits = reader.ReadInt16();
+                            if (size > 16) reader.ReadBytes(size - 16);
+                        }
+                        else if (chunk == "data")
+                        {
+                            dataBytes = size;
+                            break;
+                        }
+                        else
+                        {
+                            stream.Seek(size, SeekOrigin.Current);
+                        }
+                        if ((size & 1) == 1) stream.Seek(1, SeekOrigin.Current);
+                    }
+                    if (channels <= 0 || rate <= 0 || bits <= 0 || dataBytes <= 0) return 0;
+                    return dataBytes * 1000.0 / (rate * channels * (bits / 8.0));
+                }
+            }
+            catch { return 0; }
+        }
+
+        private void FinishClip(object token, bool ok, string error)
+        {
+            string id;
+            string file;
+            System.Media.SoundPlayer player;
+            System.Threading.Timer timer;
+            lock (_audioLock)
+            {
+                if (_clipToken != token) return;
+                id = _clipId;
+                file = _clipFile;
+                player = _clipPlayer;
+                timer = _clipTimer;
+                _clipId = null;
+                _clipFile = null;
+                _clipPlayer = null;
+                _clipToken = null;
+                _clipTimer = null;
+            }
+            try { if (player != null) player.Stop(); } catch { }
+            try { if (timer != null) timer.Dispose(); } catch { }
+            if (file != null) DeleteClipFileAsync(file);
+            if (string.IsNullOrEmpty(id)) return;
+            Emit("speech-end", new Dictionary<string, object> { { "id", id }, { "ok", ok }, { "error", error } });
+            PostToPage(new Dictionary<string, object> { { "t", "speech-end" }, { "id", id }, { "ok", ok }, { "error", error } });
+        }
+
+        private void StopAudio()
+        {
+            object token;
+            lock (_audioLock) token = _clipToken;
+            if (token != null) FinishClip(token, false, "stopped");
+        }
+
+        private static void DeleteClipFileAsync(string file)
+        {
+            var thread = new Thread(delegate()
+            {
+                for (int attempt = 0; attempt < 20; attempt++)
+                {
+                    try { File.Delete(file); return; }
+                    catch { Thread.Sleep(100); }
+                }
+            });
+            thread.IsBackground = true;
+            thread.Start();
+        }
+
         private void OnSpeakStarted(object sender, SpeakStartedEventArgs e)
         {
             string id = SpeechIdOf(e.Prompt, false);
@@ -1896,6 +2038,13 @@ namespace DshDesktopPet
                     break;
                 case "stop-speech":
                     StopSpeech();
+                    StopAudio();
+                    break;
+                case "play-audio":
+                    PlayAudio(GetString(message, "id"), GetString(message, "file"));
+                    break;
+                case "stop-audio":
+                    StopAudio();
                     break;
                 case "voices":
                     PostToPage(new Dictionary<string, object> { { "t", "voices" }, { "v", CollectVoices() } });
@@ -1976,6 +2125,12 @@ namespace DshDesktopPet
                     MoveTo(GetDouble(message, "x", Left), GetDouble(message, "y", Top));
                     break;
                 }
+                case "play-audio":
+                    PlayAudio(GetString(message, "id"), GetString(message, "file"));
+                    break;
+                case "stop-audio":
+                    StopAudio();
+                    break;
             }
         }
 

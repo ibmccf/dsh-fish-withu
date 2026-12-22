@@ -33,6 +33,7 @@ export function apply(ctx, config) {
   const packageDir = path.dirname(fileURLToPath(import.meta.url))
   const assetsDir = path.join(packageDir, 'assets')
   const dataDir = resolveDataDir()
+  const hostAudioDir = path.join(dataDir, 'host-audio')
   const positionFile = path.join(dataDir, 'position.json')
   let positionWrite = Promise.resolve()
   function persistPosition(position) {
@@ -188,7 +189,7 @@ export function apply(ctx, config) {
         await settingsWrite.catch(() => {})
         await helperClosing
         await mkdir(dataDir, { recursive: true })
-        if (!runtime.server) runtime.server = await createPetServer({ assetsDir, token, handlers, log })
+        if (!runtime.server) runtime.server = await createPetServer({ assetsDir, token, handlers, log, hostAudioDir })
         if (!runtime.executable) runtime.executable = await ensureHelper(packageDir, dataDir)
         if (runtime.helper) { runtime.helper.send({ t: 'show' }); return }
         const saved = await readFile(positionFile, 'utf8').then(JSON.parse).catch(() => null)
