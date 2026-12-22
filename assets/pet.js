@@ -124,6 +124,8 @@ import { LIVE2D_CANVAS, applyTextureFiltering, bufferResolution, dynamicResoluti
       micRunning: '请说句话，观察响度条。', micError: '无法读取所选麦克风，请检查设备和系统权限。',
       voiceLastSend: '上次发送：', voiceLastSendNone: '上次发送：还没有记录（先说一句）。',
       allowOffscreen: '允许移出屏幕（贴边更近）',
+      obsCapture: '允许 OBS 窗口捕获',
+      obsCaptureNote: '让桌宠出现在 OBS 的窗口采集列表中；采集方式请选「新版 (WGC)」，独立的提示气泡不在这个窗口里。',
       resetPosition: '恢复默认位置', hidden: '桌宠已隐藏，可在 DSH 里用 /desktop-pet show 重新显示。',
       queued: '还有 {n} 段', saveFailed: '保存失败：{e}', ttsFailed: '语音失败：{e}', loaded: '已加载：{name}',
       downloadFailed: '下载失败：{e}', clickHint: '点击气泡可跳过当前这段',
@@ -228,6 +230,8 @@ import { LIVE2D_CANVAS, applyTextureFiltering, bufferResolution, dynamicResoluti
       micRunning: 'Speak to see the input level.', micError: 'Could not read the selected microphone. Check the device and system permissions.',
       voiceLastSend: 'Last send:', voiceLastSendNone: 'Last send: nothing yet — say something first.',
       allowOffscreen: 'Allow moving off screen (closer to the edge)',
+      obsCapture: 'Allow OBS Window Capture',
+      obsCaptureNote: 'List the pet in OBS Window Capture — pick Modern (WGC) as the capture method; the separate bubble windows are not part of this window.',
       resetPosition: 'Reset position', hidden: 'Pet hidden. Use /desktop-pet show in DSH to bring it back.',
       queued: '{n} more', saveFailed: 'Save failed: {e}', ttsFailed: 'Voice failed: {e}', loaded: 'Loaded: {name}',
       downloadFailed: 'Download failed: {e}', clickHint: 'Click the bubble to skip this part',
@@ -3594,6 +3598,9 @@ import { LIVE2D_CANVAS, applyTextureFiltering, bufferResolution, dynamicResoluti
     push(row(t('clickThrough'), clickBox))
     const offscreenBox = checkbox(cfg.allowOffscreen, value => save({ allowOffscreen: value })); offscreenBox.checked = !!cfg.allowOffscreen
     push(row(t('allowOffscreen'), offscreenBox))
+    const obsCaptureBox = checkbox(cfg.obsCapture === true, value => save({ obsCapture: value }))
+    obsCaptureBox.checked = cfg.obsCapture === true
+    push(row(t('obsCapture'), obsCaptureBox, t('obsCaptureNote')))
 
     // Bubble
     section('bubble', t('sBubble'))

@@ -142,6 +142,7 @@ export function apply(ctx, config) {
     if (previous.topmost !== runtime.snapshot.topmost) runtime.helper?.send({ t: 'topmost', v: runtime.snapshot.topmost })
     if (previous.clickThrough !== runtime.snapshot.clickThrough) runtime.helper?.send({ t: 'clickthrough', v: runtime.snapshot.clickThrough })
     if (previous.allowOffscreen !== runtime.snapshot.allowOffscreen) runtime.helper?.send({ t: 'offscreen', v: runtime.snapshot.allowOffscreen })
+    if (previous.obsCapture !== runtime.snapshot.obsCapture) runtime.helper?.send({ t: 'obsCapture', v: runtime.snapshot.obsCapture })
     broadcastState()
   }
 
@@ -193,6 +194,7 @@ export function apply(ctx, config) {
           '--topmost', runtime.snapshot.topmost ? '1' : '0',
           '--clickthrough', runtime.snapshot.clickThrough ? '1' : '0',
           '--offscreen', runtime.snapshot.allowOffscreen ? '1' : '0',
+          '--obs-capture', runtime.snapshot.obsCapture ? '1' : '0',
         ]
         // Open at the configured size. Starting at a fixed 480 made the page ask for
         // its real size a moment later, which showed up as a jump/flicker at launch;

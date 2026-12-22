@@ -346,6 +346,7 @@ namespace DshDesktopPet
         public bool Topmost = true;
         public bool ClickThrough;
         public bool AllowOffscreen;
+        public bool ObsCapture;
         public bool DevTools;
 
         public static Options Parse(string[] args)
@@ -367,6 +368,7 @@ namespace DshDesktopPet
                     case "--topmost": options.Topmost = value != "0"; i++; break;
                     case "--offscreen": options.AllowOffscreen = value == "1"; i++; break;
                     case "--clickthrough": options.ClickThrough = value == "1"; i++; break;
+                    case "--obs-capture": options.ObsCapture = value == "1"; i++; break;
                     case "--devtools": options.DevTools = value == "1"; i++; break;
                 }
             }
@@ -406,6 +408,7 @@ namespace DshDesktopPet
         private bool _clickThrough;
         private bool _topmost;
         private bool _allowOffscreen;
+        private bool _obsCapture;
         private bool _closed;
         private bool _dragging;
         private Native.POINT _dragCursor;
@@ -579,6 +582,7 @@ namespace DshDesktopPet
             _options = options;
             _topmost = options.Topmost;
             _allowOffscreen = options.AllowOffscreen;
+            _obsCapture = options.ObsCapture;
             Title = "Fish with U";
             WindowStyle = WindowStyle.None;
             AllowsTransparency = true;
@@ -934,7 +938,12 @@ namespace DshDesktopPet
         private void ApplyExtendedStyles()
         {
             if (_hwnd == IntPtr.Zero) return;
-            int style = Native.GetWindowLong(_hwnd, Native.GWL_EXSTYLE) | Native.WS_EX_TOOLWINDOW;
+            // OBS's window list filters out WS_EX_TOOLWINDOW windows. Dropping the bit (while the
+            // hidden WPF owner keeps the window off the taskbar) makes "Fish with U" selectable
+            // in Window Capture; the owner and the separate input window keep their own styles.
+            int style = Native.GetWindowLong(_hwnd, Native.GWL_EXSTYLE);
+            if (_obsCapture) style &= ~Native.WS_EX_TOOLWINDOW;
+            else style |= Native.WS_EX_TOOLWINDOW;
             if (!_interactive) style |= Native.WS_EX_NOACTIVATE;
             else style &= ~Native.WS_EX_NOACTIVATE;
             if (_clickThrough || _inputActive) style |= Native.WS_EX_TRANSPARENT;
@@ -1919,6 +1928,10 @@ namespace DshDesktopPet
                 case "offscreen":
                     _allowOffscreen = GetBool(message, "v", false);
                     break;
+                case "obsCapture":
+                    _obsCapture = GetBool(message, "v", false);
+                    ApplyExtendedStyles();
+                    break;
                 case "focus":
                     SetInteractive(GetBool(message, "v", false));
                     break;
@@ -2082,7 +2095,7 @@ namespace DshDesktopPet
             Options options = Options.Parse(args);
             if (options == null)
             {
-                Console.Error.WriteLine("usage: PetHost --url <url> --data <dir> [--x N --y N] [--w N --h N] [--topmost 1] [--clickthrough 0] [--devtools 0]");
+                Console.Error.WriteLine("usage: PetHost --url <url> --data <dir> [--x N --y N] [--w N --h N] [--topmost 1] [--clickthrough 0] [--obs-capture 0] [--devtools 0]");
                 return 2;
             }
             var app = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
