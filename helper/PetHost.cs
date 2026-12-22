@@ -154,6 +154,7 @@ namespace DshDesktopPet
         private IntPtr _handle;
         private readonly Border _border;
         private readonly StackPanel _row;
+        private readonly System.Windows.Shapes.Polygon _tail;
         private readonly Rectangle[] _bars;
         private readonly double[] _levels = new double[5];
         private bool _wave;
@@ -216,7 +217,28 @@ namespace DshDesktopPet
                 MaxWidth = maxWidth,
                 Child = _row,
             };
-            Content = _border;
+            // Small downward dialogue tail centred under the card. It is part of
+            // this window (not a separate HWND), pointing at the model below.
+            _tail = new System.Windows.Shapes.Polygon
+            {
+                Points = new PointCollection(new[] { new Point(0, 0), new Point(14, 0), new Point(7, 9) }),
+                Fill = DefaultSurface,
+                Stroke = DefaultBorder,
+                StrokeThickness = 1.5,
+                StrokeLineJoin = PenLineJoin.Round,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(0, -1.5, 0, 0),
+                Visibility = Visibility.Collapsed,
+            };
+            var host = new Grid();
+            host.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            host.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            Grid.SetRow(_border, 0);
+            Grid.SetRow(_tail, 1);
+            host.Children.Add(_border);
+            host.Children.Add(_tail);
+            Content = host;
             SourceInitialized += delegate
             {
                 IntPtr handle = new WindowInteropHelper(this).Handle;
@@ -257,6 +279,8 @@ namespace DshDesktopPet
             Brush surface = ParseBrush(background);
             _border.Background = surface ?? DefaultSurface;
             _border.BorderBrush = surface == null ? DefaultBorder : (ink ?? DefaultInk);
+            _tail.Fill = _border.Background;
+            _tail.Stroke = _border.BorderBrush;
         }
 
         private static Brush ParseBrush(string value)
@@ -320,6 +344,12 @@ namespace DshDesktopPet
             // so scale is exactly the factor that turns it into the size it will occupy there.
             double width = ActualWidth * scale;
             double height = ActualHeight * scale;
+            // The tail hangs below the card, so reserve its height when the
+            // bubble sits above the anchor (speech over her head).
+            _tail.Visibility = above ? Visibility.Visible : Visibility.Collapsed;
+            UpdateLayout();
+            width = ActualWidth * scale;
+            height = ActualHeight * scale;
             double minLeft = work.Left + 4;
             double maxLeft = Math.Max(minLeft, work.Right - width - 4);
             double minTop = work.Top + 4;
