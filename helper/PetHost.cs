@@ -217,13 +217,17 @@ namespace DshDesktopPet
                 MaxWidth = maxWidth,
                 Child = _row,
             };
-            // Downward dialogue tail centred under the card. Solid (no stroke
-            // path to vanish on the model's light headband), slightly overlapping
-            // the card edge so it reads as one bubble pointing at her.
+            // Downward dialogue tail centred under the card. Solid and large
+            // (white on the model's light headband with even a thick stroke
+            // would vanish), overlapping the card edge so it reads as one
+            // bubble pointing at her.
             _tail = new System.Windows.Shapes.Polygon
             {
-                Points = new PointCollection(new[] { new Point(0, 0), new Point(16, 0), new Point(8, 11) }),
+                Points = new PointCollection(new[] { new Point(0, 0), new Point(20, 0), new Point(10, 13) }),
                 Fill = DefaultSurface,
+                Stroke = DefaultBorder,
+                StrokeThickness = 2,
+                StrokeLineJoin = PenLineJoin.Round,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Top,
                 Margin = new Thickness(0, -2, 0, 0),
@@ -357,8 +361,10 @@ namespace DshDesktopPet
             // Position natively: WPF's Left/Top are DIPs of whatever DPI WPF currently believes the
             // window has, and re-converting a DIP position there is what let a high-DPI screen push
             // the bubble away from the point the page had measured.
-            Native.SetWindowPos(_handle, Native.HWND_TOPMOST, left, top, 0, 0,
-                Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
+            // No SWP_NOSIZE here: toggling the tail changes ActualHeight, and a
+            // size-less move leaves the HWND at the old (tail-less) height.
+            Native.SetWindowPos(_handle, Native.HWND_TOPMOST, left, top, (int)Math.Round(width), (int)Math.Round(height),
+                Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
             RaiseAbove();
             // Only now, with the text measured and the window in place, let it show.
             if (!wasVisible) Opacity = 1;
