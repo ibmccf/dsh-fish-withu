@@ -23,6 +23,7 @@ import { LIVE2D_CANVAS, applyTextureFiltering, bufferResolution, dynamicResoluti
 import { overlayPetBox } from './overlay-layout.js'
 import { copyTextToClipboard } from './clipboard.js'
 import { uploadHostAudio, wavFromSamples } from './host-speech.js'
+import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubblePlacement, windowSizeForBox } from './bubble-window.js'
 
 (() => {
   'use strict'
@@ -143,6 +144,8 @@ import { uploadHostAudio, wavFromSamples } from './host-speech.js'
       listening: '● 在听…', voiceSending: '识别中…', voiceEmpty: '没听清，再说一次', voiceFailed: '语音识别失败',
       voiceNoMic: '拿不到麦克风，检查系统权限', voiceNotSent: '已识别，但没有可发送的会话',
       voiceCancelled: '已取消',
+      bubbleInWindow: '气泡显示在窗口内',
+      bubbleInWindowNote: '保持开启：窗口上方多预留 30% 给说话气泡，识别气泡仍在胸口；两个气泡都在主窗口里，OBS 用 WGC 采集这个窗口即可连气泡一起录到。',
       voiceCancelOnClick: '点桌宠取消语音输入',
       voiceCancelOnClickNote: '语音输入或识别中时，点一下桌宠即取消本次输入并丢弃录音，不发送到会话。',
       thinking: '思考中....',
@@ -254,6 +257,8 @@ import { uploadHostAudio, wavFromSamples } from './host-speech.js'
       voiceFailed: 'Speech recognition failed', voiceNoMic: 'No microphone access — check the system permission',
       voiceNotSent: 'Recognised, but no conversation to send it to',
       voiceCancelled: 'Cancelled',
+      bubbleInWindow: 'Show bubbles inside the pet window',
+      bubbleInWindowNote: 'On: the window gains a 30% strip above the model for speech bubbles, the transcript stays on her chest, and both are inside the main window — OBS Modern (WGC) Window Capture records them too.',
       voiceCancelOnClick: 'Click the pet to cancel speech input',
       voiceCancelOnClickNote: 'While recording or recognising, one click cancels this input and discards the audio — nothing is sent.',
       thinking: 'Thinking....',
@@ -630,12 +635,29 @@ import { uploadHostAudio, wavFromSamples } from './host-speech.js'
     const style = cfg.bubble || {}
     const bubbleStyle = els.bubble.style
     // The overlay lays bubbles out by CSS; the desktop's pixel offsets do not apply there.
-    if (!overlayWindow) {
+    // In-window bubbles are placed from the model anchor instead (placeInWindowBubble).
+    if (!overlayWindow && cfg?.bubble?.inWindow !== true) {
       const align = style.align === 'left' || style.align === 'right' ? style.align : 'center'
       bubbleStyle.left = align === 'center' ? '50%' : `${Number(style.offsetX) || 0}px`
       bubbleStyle.right = align === 'right' ? `${Number(style.offsetX) || 0}px` : ''
       bubbleStyle.top = `${Number(style.offsetY ?? 146) || 0}px`
       bubbleStyle.transform = align === 'center' ? 'translateX(-50%)' : ''
+    }
+    // Switching modes must not show two bubbles: clear the native windows when entering
+    // in-window mode, and hand the current text back to them when leaving it.
+    if (before && before.bubble?.inWindow !== cfg.bubble?.inWindow) {
+      if (cfg.bubble?.inWindow === true) {
+        sendHost({ t: 'bubble', kind: 'speech', text: '', visible: false })
+        sendHost({ t: 'bubble', kind: 'voice', text: '', visible: false })
+        syncInWindowBubbles()
+      } else {
+        els.bubble.classList.remove('in-window')
+        els.voiceBubble.classList.remove('in-window')
+        els.bubble.classList.add('hidden')
+        els.voiceBubble.classList.add('hidden')
+        if (shownBubbles.speech) hostBubble('speech', shownBubbles.speech, true)
+        if (shownBubbles.voice) hostBubble('voice', shownBubbles.voice, true, shownBubbles.wave)
+      }
     }
     // The overlay fills whatever browser-source size OBS gives it; keep the desktop's proportions.
     const overlayFontScale = overlayWindow ? boxSize() / Math.max(1, desiredBox()) : 1
@@ -688,7 +710,8 @@ import { uploadHostAudio, wavFromSamples } from './host-speech.js'
   function scaleMax() {
     const room = screenRoom()
     if (!room.w || !room.h) return SCALE_MAX
-    const largest = Math.min(room.w, room.h) / (BASE * 2)
+    const headroomShare = cfg?.bubble?.inWindow === true ? 1 + BUBBLE_HEADROOM_FRACTION : 1
+    const largest = Math.min(room.w, room.h / headroomShare) / (BASE * 2)
     const steps = Math.floor(largest / SCALE_STEP + 1e-6)
     // Hundredths, not 29 × 0.05: the slider's value has to sit on its own step grid exactly.
     return clamp(Math.round(steps * SCALE_STEP * 100) / 100, SCALE_MIN, SCALE_MAX)
@@ -724,6 +747,7 @@ import { uploadHostAudio, wavFromSamples } from './host-speech.js'
     // change) must not be drawn past, or the top of her head is cut off.
     const width = window.innerWidth || target
     const height = window.innerHeight || target
+    if (bubblesInWindow()) return Math.max(BOX_MIN, Math.min(target, width, height / (1 + BUBBLE_HEADROOM_FRACTION)))
     return Math.max(BOX_MIN, Math.min(target, width, height))
   }
 
@@ -733,6 +757,7 @@ import { uploadHostAudio, wavFromSamples } from './host-speech.js'
     const size = boxSize()
     els.wrap.style.width = `${size}px`
     els.wrap.style.height = `${size}px`
+    if (bubblesInWindow()) placeInWindowBubble('speech'), placeInWindowBubble('voice')
     if (thinkingActive) placeThinking()
     if (live2d.app && lastFitBox !== size) {
       lastFitBox = size
@@ -774,6 +799,10 @@ import { uploadHostAudio, wavFromSamples } from './host-speech.js'
       const rect = els.bubble.getBoundingClientRect()
       regions.push([rect.left, rect.top, rect.width, rect.height + 8, 0])
     }
+    if (!els.voiceBubble.classList.contains('hidden')) {
+      const rect = els.voiceBubble.getBoundingClientRect()
+      regions.push([rect.left, rect.top, rect.width, rect.height, 0])
+    }
     if (!els.menu.classList.contains('hidden')) {
       const rect = els.menu.getBoundingClientRect()
       regions.push([rect.left, rect.top, rect.width, rect.height, 0])
@@ -804,10 +833,11 @@ import { uploadHostAudio, wavFromSamples } from './host-speech.js'
     // One CSS pixel is one WPF DIP: the host pins WebView2's zoom so the page can measure itself.
     // Multiplying by a ratio sampled mid-resize made the two sides chase each other.
     const width = Math.round(desiredBox())
-    const height = width
+    const { w, h } = windowSizeForBox(width, bubblesInWindow())
+    const height = h
     // Hysteresis: a couple of pixels of rounding must not start a resize loop.
-    if (Math.abs(width - requested.w) < 2 && Math.abs(height - requested.h) < 2) return
-    requested = { w: width, h: height }
+    if (Math.abs(w - requested.w) < 2 && Math.abs(height - requested.h) < 2) return
+    requested = { w, h: height }
     resizeHoldUntil = performance.now() + 600
     // Leading + trailing throttle: the first move of a drag goes out at once, the last one still
     // arrives after the hand has stopped.
@@ -1814,6 +1844,60 @@ import { uploadHostAudio, wavFromSamples } from './host-speech.js'
   // ---- bubbles ------------------------------------------------------------
   // Two independent windows owned by the native host: one over her head for what she says, one on her
   // chest for what the microphone heard. Without the host (plain browser) the page's own bubble is used.
+  //
+  // With `bubble.inWindow` the same two bubbles are drawn inside the pet window instead, so an
+  // OBS Window Capture of `Fish with U` includes them. Speech grows upward from the head anchor
+  // into the reserved strip (and may cover the top of the model when long); the voice bubble
+  // stays centred on its chest anchor.
+
+  const bubblesInWindow = () => !overlayWindow && !settingsWindow && !historyWindow && cfg?.bubble?.inWindow === true && !!bridge
+
+  /** Reserved strip above the model in the current mode; 0 when bubbles stay native. */
+  function bubbleHeadroomNow() {
+    return bubblesInWindow() ? bubbleHeadroom(boxSize()) : 0
+  }
+
+  /** Place one in-window bubble from its settings anchor over the measured model box. */
+  function placeInWindowBubble(kind) {
+    const node = kind === 'voice' ? els.voiceBubble : els.bubble
+    if (!node || node.classList.contains('hidden') || !node.offsetWidth) return
+    node.classList.add('in-window')
+    const rect = els.wrap.getBoundingClientRect()
+    const modelBox = live2d.box
+      ? { left: rect.left + live2d.box.left, top: rect.top + live2d.box.top, width: live2d.box.width, height: live2d.box.height }
+      : { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
+    const place = (cfg.bubble && cfg.bubble[kind]) || {}
+    const anchor = clamp(Number(place.anchor ?? (kind === 'voice' ? 0.64 : 0)), -0.5, 1.5)
+    const placed = inWindowBubblePlacement({
+      box: modelBox,
+      anchor,
+      offsetX: Number(place.offsetX) || 0,
+      offsetY: (Number(place.offsetY) || 0) + (kind === 'speech' ? -4 : 0),
+      width: node.offsetWidth,
+      height: node.offsetHeight,
+    })
+    node.style.left = `${placed.left}px`
+    node.style.top = `${clampBubbleTop(placed.top, node.offsetHeight, window.innerHeight)}px`
+    node.style.transform = 'none'
+    if (placed.above && kind === 'speech') els.bubbleTail.style.left = `${clamp(placed.left + node.offsetWidth / 2 - placed.left, 14, Math.max(14, node.offsetWidth - 14))}px`
+  }
+
+  /** Show/hide the in-window bubbles from what is currently on screen; used on mode switches. */
+  function syncInWindowBubbles() {
+    if (!bubblesInWindow()) return
+    els.bubble.classList.add('in-window')
+    els.voiceBubble.classList.add('in-window')
+    if (shownBubbles.speech) {
+      els.bubbleText.textContent = shownBubbles.speech
+      els.bubble.classList.remove('hidden')
+      placeInWindowBubble('speech')
+    } else els.bubble.classList.add('hidden')
+    if (shownBubbles.voice) {
+      els.voiceBubbleText.textContent = shownBubbles.voice
+      els.voiceBubble.classList.remove('hidden')
+      placeInWindowBubble('voice')
+    } else els.voiceBubble.classList.add('hidden')
+  }
 
   function bubbleAnchor(kind) {
     const rect = els.wrap.getBoundingClientRect()
@@ -1860,6 +1944,22 @@ import { uploadHostAudio, wavFromSamples } from './host-speech.js'
       if (kind === 'voice') shownBubbles.wave = wave === true
     }
     publishOverlayBubble(kind, text, visible, wave)
+    if (bubblesInWindow()) {
+      const node = kind === 'voice' ? els.voiceBubble : els.bubble
+      const textNode = kind === 'voice' ? els.voiceBubbleText : els.bubbleText
+      if (visible === false || !text) {
+        node.classList.add('hidden')
+        textNode.textContent = ''
+      } else {
+        node.classList.add('in-window')
+        textNode.textContent = text
+        node.classList.remove('hidden')
+        requestAnimationFrame(() => placeInWindowBubble(kind))
+      }
+      lastHit = ''
+      syncLayout()
+      return true
+    }
     const anchor = bubbleAnchor(kind)
     const style = cfg.bubble || {}
     // One bubble shows the whole line (it wraps); only this budget can stop it growing. The input
@@ -1932,7 +2032,7 @@ import { uploadHostAudio, wavFromSamples } from './host-speech.js'
     if (remaining > 0) { els.bubbleMore.textContent = t('queued', { n: remaining }); els.bubbleMore.classList.remove('hidden') }
     else els.bubbleMore.classList.add('hidden')
     els.bubble.title = t('clickHint')
-    if (!bridge) els.bubble.classList.remove('hidden')
+    if (!bridge || bubblesInWindow()) els.bubble.classList.remove('hidden')
     setBubbleText(text)
     els.bubble.style.animation = 'none'
     void els.bubble.offsetWidth
@@ -3813,6 +3913,12 @@ import { uploadHostAudio, wavFromSamples } from './host-speech.js'
     const obsCaptureBox = checkbox(cfg.obsCapture === true, value => save({ obsCapture: value }))
     obsCaptureBox.checked = cfg.obsCapture === true
     push(row(t('obsCapture'), obsCaptureBox, t('obsCaptureNote')))
+    const inWindowBox = checkbox(cfg.bubble?.inWindow === true, value => {
+      if (value) save({ bubble: { inWindow: true }, obsCapture: true })
+      else save({ bubble: { inWindow: false } })
+    })
+    inWindowBox.checked = cfg.bubble?.inWindow === true
+    push(row(t('bubbleInWindow'), inWindowBox, t('bubbleInWindowNote')))
     // OBS browser-source overlay: display-only page showing the pet, bubbles and transcripts.
     push(el('div', { class: 'note', text: t('overlayNote') }))
     push(el('div', { class: 'btns' }, [el('button', {

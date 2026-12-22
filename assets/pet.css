@@ -137,7 +137,9 @@ body.talking .pet-mouth-open { opacity: 1; animation: pet-talk 170ms ease-in-out
   width: fit-content;
   min-width: 0;
   max-width: calc(100% - 24px);
-  max-height: calc(100% - 340px);
+  /* In-window mode reserves its strip in JS and clamps the top; a long line may
+     cover the top of the model. The plain-browser fallback keeps the old cap. */
+  max-height: min(78%, calc(100% - 340px));
   padding: 10px 12px 9px;
   background: var(--bubble);
   color: var(--ink);
@@ -152,8 +154,8 @@ body.talking .pet-mouth-open { opacity: 1; animation: pet-talk 170ms ease-in-out
 }
 #bubble::-webkit-scrollbar { width: 0; height: 0; }
 @keyframes pop {
-  from { transform: translateX(-50%) scale(0.9) translateY(6px); opacity: 0; }
-  to   { transform: translateX(-50%) scale(1) translateY(0); opacity: 1; }
+  from { transform: scale(0.9) translateY(6px); opacity: 0; }
+  to   { transform: scale(1) translateY(0); opacity: 1; }
 }
 #bubble-text { white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere; }
 #bubble-more { margin-top: 4px; font-size: 11px; color: var(--ink-soft); }
@@ -168,6 +170,19 @@ body.talking .pet-mouth-open { opacity: 1; animation: pet-talk 170ms ease-in-out
   border-right: 1px solid var(--line);
   border-bottom: 1px solid var(--line);
   transform: rotate(45deg);
+}
+
+/* In-window bubbles: positioned by placeInWindowBubble from the model anchor.
+   The speech bubble grows upward into the reserved strip (and may cover the top
+   of the model when long); the chest bubble is centred on the voice anchor. */
+#bubble.in-window, #voice-bubble.in-window {
+  left: 0;
+  top: 0;
+  transform: none;
+}
+#voice-bubble.in-window {
+  max-width: 92%;
+  max-height: 88%;
 }
 
 /* ---- right-click menu --------------------------------------------------- */
