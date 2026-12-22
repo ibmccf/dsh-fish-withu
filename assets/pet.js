@@ -23,7 +23,7 @@ import { LIVE2D_CANVAS, applyTextureFiltering, bufferResolution, dynamicResoluti
 import { overlayPetBox } from './overlay-layout.js'
 import { copyTextToClipboard } from './clipboard.js'
 import { uploadHostAudio, wavFromSamples } from './host-speech.js'
-import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubblePlacement, speechTailLeft, windowSizeForBox } from './bubble-window.js'
+import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubblePlacement, windowSizeForBox } from './bubble-window.js'
 
 (() => {
   'use strict'
@@ -41,7 +41,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
   const $ = id => document.getElementById(id)
   const els = {
     wrap: $('pet-wrap'), sprite: $('sprite'), canvas: $('live2d'), bubble: $('bubble-card'),
-    bubbleText: $('bubble-text'), bubbleMore: $('bubble-more'), bubbleTail: $('bubble-tail'), menu: $('menu'), panel: $('panel'),
+    bubbleText: $('bubble-text'), bubbleMore: $('bubble-more'), menu: $('menu'), panel: $('panel'),
     voiceBubble: $('voice-bubble'), voiceBubbleText: $('voice-bubble-text'),
     thinking: $('thinking'), thinkingText: $('thinking-text'),
     history: $('history'), historyList: $('history-list'), historyTitle: $('history-title'), historyClose: $('history-close'),
@@ -491,18 +491,12 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     if (overlayWindow) applyOverlayBubbles(next?.overlayBubbles)
   }
 
-  /** Hide the speech tail whenever the speech card itself is hidden. */
-  function hideSpeechTail() {
-    if (els.bubbleTail) els.bubbleTail.classList.add('hidden')
-  }
-
   /** Hide one overlay bubble (kind: 'speech' | 'voice'). */
   function hideOverlayBubble(kind) {
     const voice = kind === 'voice'
     const box = voice ? els.voiceBubble : els.bubble
     const textNode = voice ? els.voiceBubbleText : els.bubbleText
     box.classList.add('hidden')
-    if (!voice) hideSpeechTail()
     textNode.textContent = ''
   }
 
@@ -534,19 +528,6 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     if (textNode.textContent !== data.text) textNode.textContent = data.text
     if (!voice) els.bubbleMore.classList.add('hidden')
     box.classList.remove('hidden')
-    if (!voice) {
-      // Overlay bubbles sit at the top of the browser source; mirror the tail
-      // under the card so it reads as a dialogue bubble there too.
-      requestAnimationFrame(() => {
-        if (box.classList.contains('hidden')) return
-        const rect = box.getBoundingClientRect()
-        els.bubbleTail.style.left = `${rect.left + rect.width / 2 - 6}px`
-        els.bubbleTail.style.marginLeft = '0px'
-        els.bubbleTail.style.top = `${rect.bottom - 4}px`
-        els.bubbleTail.style.display = ''
-        els.bubbleTail.classList.remove('hidden')
-      })
-    }
   }
 
   // ---- "思考中...." ---------------------------------------------------------
@@ -673,7 +654,6 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
         els.bubble.classList.remove('in-window')
         els.voiceBubble.classList.remove('in-window')
         els.bubble.classList.add('hidden')
-        hideSpeechTail()
         els.voiceBubble.classList.add('hidden')
         if (shownBubbles.speech) hostBubble('speech', shownBubbles.speech, true)
         if (shownBubbles.voice) hostBubble('voice', shownBubbles.voice, true, shownBubbles.wave)
@@ -686,7 +666,6 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     bubbleStyle.fontFamily = style.fontFamily || ''
     bubbleStyle.color = style.color || ''
     bubbleStyle.background = style.background || ''
-    els.bubbleTail.style.background = style.background || ''
     if (els.voiceBubble) {
       const voiceStyle = els.voiceBubble.style
       voiceStyle.fontSize = `${bubbleFontSize}px`
@@ -1899,20 +1878,6 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     node.style.left = `${placed.left}px`
     node.style.top = `${clampBubbleTop(placed.top, node.offsetHeight, window.innerHeight)}px`
     node.style.transform = 'none'
-    if (kind === 'speech') {
-      // Dialogue tail below the card, centred under it and aimed at the model.
-      // Always shown with the speech bubble — the old `anchor <= 0.02` gate hid
-      // it whenever the user nudged the anchor (e.g. 0.04) even though the
-      // bubble still sits above her head.
-      const cardRect = node.getBoundingClientRect()
-      const modelCentre = modelBox.left + modelBox.width / 2
-      const tailLeft = speechTailLeft({ cardLeft: cardRect.left, cardWidth: cardRect.width, modelCentre })
-      els.bubbleTail.style.left = `${tailLeft}px`
-      els.bubbleTail.style.marginLeft = '0px'
-      els.bubbleTail.style.top = `${Math.min(window.innerHeight - 8, cardRect.bottom - 4)}px`
-      els.bubbleTail.style.display = ''
-      els.bubbleTail.classList.remove('hidden')
-    }
   }
 
   /** Show/hide the in-window bubbles from what is currently on screen; used on mode switches. */
@@ -1924,10 +1889,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       els.bubbleText.textContent = shownBubbles.speech
       els.bubble.classList.remove('hidden')
       placeInWindowBubble('speech')
-    } else {
-      els.bubble.classList.add('hidden')
-      hideSpeechTail()
-    }
+    } else els.bubble.classList.add('hidden')
     if (shownBubbles.voice) {
       els.voiceBubbleText.textContent = shownBubbles.voice
       els.voiceBubble.classList.remove('hidden')
@@ -1985,7 +1947,6 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       const textNode = kind === 'voice' ? els.voiceBubbleText : els.bubbleText
       if (visible === false || !text) {
         node.classList.add('hidden')
-        if (kind === 'speech') hideSpeechTail()
         textNode.textContent = ''
       } else {
         node.classList.add('in-window')
@@ -2085,7 +2046,6 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     clearBody(true)
     hostBubble('speech', '', false)
     els.bubble.classList.add('hidden')
-    hideSpeechTail()
     lastHit = ''
     syncLayout()
   }

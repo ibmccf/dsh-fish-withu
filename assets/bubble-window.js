@@ -67,17 +67,3 @@ export function clampBubbleTop(top, height, windowHeight) {
   if (!win) return Number(top) || 0
   return Math.min(Math.max(0, Number(top) || 0), Math.max(0, win - h))
 }
-
-/**
- * Left edge (window coordinates) for the speech bubble's downward tail.
- * The tail is centred under the card, preferring the model centre but never
- * leaving the card's bottom edge. Returns the polygon's left edge.
- */
-export function speechTailLeft({ cardLeft, cardWidth, modelCentre, tailWidth = 12, inset = 14 }) {
-  const left = Number(cardLeft) || 0
-  const width = Number(cardWidth) || 0
-  const minCentre = left + Math.min(inset, width / 2)
-  const maxCentre = left + width - Math.min(inset, width / 2)
-  const centre = Math.min(Math.max(Number(modelCentre) || 0, minCentre), Math.max(minCentre, maxCentre))
-  return Math.round(centre - (Number(tailWidth) || 0) / 2)
-}

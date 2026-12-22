@@ -161,20 +161,6 @@ body.talking .pet-mouth-open { opacity: 1; animation: pet-talk 170ms ease-in-out
 }
 #bubble-text { white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere; }
 #bubble-more { display: none !important; }
-#bubble-tail {
-  position: absolute;
-  top: calc(100% - 4px);
-  left: 50%;
-  width: 12px;
-  height: 12px;
-  margin-left: -6px;
-  background: var(--bubble);
-  border-right: 1px solid var(--line);
-  border-bottom: 1px solid var(--line);
-  transform: rotate(45deg);
-  pointer-events: none;
-  z-index: 5;
-}
 
 /* In-window bubbles: positioned by placeInWindowBubble from the model anchor.
    The speech bubble grows upward into the reserved strip (and may cover the top
@@ -306,7 +292,7 @@ body.talking .pet-mouth-open { opacity: 1; animation: pet-talk 170ms ease-in-out
    hidden, so the list simply fills the frame and follows the window's size. The native title
    bar already names the window and closes it, so the in-page title row is dropped there; it
    stays in the plain-browser fallback, which has no title bar of its own. */
-.history-view #pet-wrap, .history-view #bubble-card, .history-view #bubble-tail, .history-view #menu { display: none; }
+.history-view #pet-wrap, .history-view #bubble-card, .history-view #menu { display: none; }
 .history-view .history-head { display: none; }
 .history-view #history {
   inset: 0;
