@@ -82,6 +82,9 @@ namespace DshDesktopPet
         internal static extern IntPtr SetCapture(IntPtr hWnd);
 
         [DllImport("user32.dll")]
+        internal static extern IntPtr GetCapture();
+
+        [DllImport("user32.dll")]
         internal static extern bool ReleaseCapture();
 
         [DllImport("user32.dll")]
@@ -742,13 +745,24 @@ namespace DshDesktopPet
                 _dragging = false;
                 return;
             }
+            // Capture the mouse for this window. GetAsyncKeyState is NOT reliable here: when the
+            // foreground window belongs to a higher-integrity process (Task Manager, an elevated
+            // fullscreen app), UIPI blocks the call and it returns 0. The old timer read that as
+            // "button released" and ended the drag on its first tick. With capture, the release
+            // arrives as WM_LBUTTONUP on this window (handled in WndProc) instead.
+            Native.SetCapture(_hwnd);
             if (_dragTimer == null)
             {
                 _dragTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
                 _dragTimer.Tick += delegate(object sender, EventArgs args)
                 {
-                    short key = Native.GetAsyncKeyState(Native.VK_LBUTTON);
-                    if ((key & 0x8000) == 0) EndDrag();
+                    if (!_dragging) return;
+                    // Capture is the primary signal; the key-state query is only a fallback for the
+                    // (rare) case capture could not be taken. It can still be blocked by UIPI, so it
+                    // must never override a capture we own.
+                    bool held = Native.GetCapture() == _hwnd
+                        || (Native.GetAsyncKeyState(Native.VK_LBUTTON) & 0x8000) != 0;
+                    if (!held) EndDrag();
                     else FollowCursor();
                 };
             }
@@ -803,10 +817,13 @@ namespace DshDesktopPet
         private void EndDrag()
         {
             if (!_dragging) return;
-            if (!_touchDrag) FollowCursor();
+            bool touch = _touchDrag;
+            if (!touch) FollowCursor();
             _dragging = false;
             _touchDrag = false;
             if (_dragTimer != null) _dragTimer.Stop();
+            // Give the capture taken in StartDrag back; a mouse drag ends on WM_LBUTTONUP.
+            if (!touch && Native.GetCapture() == _hwnd) Native.ReleaseCapture();
             bool moved = _dragTravel > DragThresholdPx;
             if (Environment.GetEnvironmentVariable("PET_DEBUG") == "1")
             {
