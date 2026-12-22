@@ -19,7 +19,7 @@ import { normalizeThinkingStyle, thinkingFontSize, thinkingTextShadow } from './
 import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
 import { gateSpeechSamples } from './voice-gate.js'
 import { formatHistoryTime, messageHistoryText, pushBubbleHistory } from './bubble-history.js'
-import { LIVE2D_CANVAS, applyTextureFiltering, dynamicResolutionEnabled, resolveBufferStep, steppedBufferSize } from './live2d-resolution.js'
+import { LIVE2D_CANVAS, applyTextureFiltering, bufferResolution, dynamicResolutionEnabled, fullBufferSize, normalizeDpr, resolveBufferStep, steppedBufferSize } from './live2d-resolution.js'
 
 (() => {
   'use strict'
@@ -282,6 +282,9 @@ import { LIVE2D_CANVAS, applyTextureFiltering, dynamicResolutionEnabled, resolve
   let folderWaiters = new Map()
   let idCounter = 0
   const live2d = { key: '', app: null, model: null, visible: null, box: null, error: '', chestIndex: -1, basinIndex: -1, skirtIndex: -1, bodyIndex: -1, basinForced: false, skirtForced: false, gesture: false, parts: null }
+  // One listener for the page: a resize changes the pet box, and a DPR change
+  // (moving to another monitor) also announces itself this way.
+  window.addEventListener('resize', () => syncLive2dResolution())
   let mouthLevel = 0
   let talking = false
 
@@ -879,7 +882,7 @@ import { LIVE2D_CANVAS, applyTextureFiltering, dynamicResolutionEnabled, resolve
       transparent: true,
       backgroundAlpha: 0,
       antialias: true,
-      resolution: window.devicePixelRatio || 1,
+      resolution: normalizeDpr(window.devicePixelRatio),
       autoDensity: false,
       autoStart: true,
       // The touch mask samples this canvas from a 2D context; without a preserved buffer the
@@ -916,8 +919,6 @@ import { LIVE2D_CANVAS, applyTextureFiltering, dynamicResolutionEnabled, resolve
       lastPhysics = now
       updatePetPhysics(internal, dt)
     })
-    document.addEventListener('visibilitychange', () => syncLive2dResolution())
-    window.addEventListener('resize', () => syncLive2dResolution())
     // After physics and pose, before the draw: the only place a head offset survives this rig.
     // Body cues are written in the same place so a gesture is not overwritten by the rig's own pose.
     let lastBody = performance.now()
@@ -958,6 +959,13 @@ import { LIVE2D_CANVAS, applyTextureFiltering, dynamicResolutionEnabled, resolve
       } catch {}
     })
     fitLive2d()
+    // The first render starts at the full device-pixel buffer; now that the
+    // model and its app exist, let the dynamic-resolution step shrink it to
+    // the displayed size (the settings may have arrived before the model).
+    bufferStep.size = null
+    bufferStep.pendingSince = null
+    clearTimeout(bufferTimer)
+    syncLive2dResolution()
     // The resting part opacities are captured once the first frames have run: the pose manager writes
     // them on its first update, and a snapshot taken before that would keep parts that must stay
     // hidden. A gesture that is already running wins — wait for it to finish instead.
@@ -978,24 +986,21 @@ import { LIVE2D_CANVAS, applyTextureFiltering, dynamicResolutionEnabled, resolve
 
   /**
    * Trilinear sampling for the model's own textures. The Cubism assets ship as
-   * large images that are sampled far below their native size once the pet is
-   * shrunk; without mipmaps that minification aliases and shimmers. Only the
-   * already-loaded textures are touched, and anything unrecognised is left alone.
+   * large images; minification without mipmaps aliases and shimmers. On PIXI 6
+   * the sampling mode lives on each BaseTexture (`mipmap` + `scaleMode`), and
+   * the model's loaded PIXI.Texture objects are in `model.textures` — the
+   * internal Cubism renderer has no getTextureNo() accessor to walk drawables.
    */
   function applyModelTextureFiltering(model) {
     try {
-      const internal = model?.internalModel
-      const drawables = internal?.coreModel?.getDrawableIDs?.() ?? []
-      const textures = new Set()
-      const renderer = internal?.renderer
-      for (const id of drawables) {
-        const textureId = renderer?.getTextureNo?.(id) ?? renderer?.getTexture?.(id)
-        const texture = textureId?.texture ?? textureId
-        const base = texture?.baseTexture ?? texture
-        if (base && typeof base === 'object') textures.add(base)
-      }
-      const adjusted = applyTextureFiltering([...textures])
-      if (adjusted) report('info', `live2d textures: mipmaps enabled on ${adjusted} texture(s)`)
+      const PIXI = window.PIXI
+      const loaded = Array.isArray(model?.textures) ? model.textures : []
+      const bases = loaded.map(texture => texture?.baseTexture).filter(base => base && typeof base === 'object')
+      const adjusted = applyTextureFiltering(bases, {
+        linearScaleMode: PIXI?.SCALE_MODES?.LINEAR ?? 1,
+        mipmapOn: PIXI?.MIPMAP_MODES?.ON ?? 2,
+      })
+      report('info', `live2d textures: ${bases.length} loaded, ${adjusted} set to mipmapped linear`)
     } catch (error) {
       report('warn', `live2d texture filtering skipped: ${error?.message || error}`)
     }
@@ -1003,7 +1008,8 @@ import { LIVE2D_CANVAS, applyTextureFiltering, dynamicResolutionEnabled, resolve
 
   /** How long a smaller buffer must be the target before it is applied. */
   const BUFFER_SHRINK_MS = 600
-  const bufferStep = { size: CANVAS, pendingSince: null }
+  /** `size` is the drawing-buffer edge in device pixels; null = read it from the live renderer. */
+  const bufferStep = { size: null, pendingSince: null }
   let bufferTimer = 0
 
   /**
@@ -1014,13 +1020,23 @@ import { LIVE2D_CANVAS, applyTextureFiltering, dynamicResolutionEnabled, resolve
    */
   function syncLive2dResolution() {
     const app = live2d.app
-    if (!dynamicResolutionEnabled(cfg, app)) {
-      bufferStep.size = CANVAS
+    const renderer = app?.renderer
+    if (!renderer) return
+    if (!(bufferStep.size > 0)) {
+      bufferStep.size = Math.round(renderer.screen.width * (renderer.resolution || 1))
       bufferStep.pendingSince = null
+    }
+    const dpr = normalizeDpr(window.devicePixelRatio)
+    const full = fullBufferSize(dpr, CANVAS)
+    if (!dynamicResolutionEnabled(cfg, app)) {
       clearTimeout(bufferTimer)
+      bufferStep.pendingSince = null
+      if (bufferStep.size !== full) {
+        applyBufferSize(full)
+        bufferStep.size = full
+      }
       return
     }
-    const dpr = clamp(Number(window.devicePixelRatio) || 1, 1, 4)
     const target = steppedBufferSize(boxSize(), dpr, CANVAS)
     const now = performance.now()
     const step = resolveBufferStep(bufferStep, target, now, BUFFER_SHRINK_MS)
@@ -1037,19 +1053,18 @@ import { LIVE2D_CANVAS, applyTextureFiltering, dynamicResolutionEnabled, resolve
 
   function applyBufferSize(size) {
     const app = live2d.app
-    if (!app?.renderer) return
+    const renderer = app?.renderer
+    if (!renderer) return
     const next = Math.round(size)
-    // The drawing buffer is `screen * resolution`; compare in logical units so a
-    // shrink that lands on the current size is a no-op in either mode.
-    const current = Math.round(app.renderer.height / (app.renderer.resolution || 1))
-    if (!(next > 0) || next === current) return
+    const resolution = bufferResolution(next, CANVAS)
+    if (!(next > 0) || Math.abs((renderer.resolution || 1) - resolution) < 1e-6) return
     try {
-      // Keep the resolution at 1 and match the logical space exactly; the
-      // pixel ratio is carried by the buffer size itself.
-      app.renderer.resolution = 1
-      app.renderer.resize(next, next)
-      app.screen?.set?.(next, next)
-      report('info', `live2d buffer ${next}px for displayed ${Math.round(boxSize())}px @${window.devicePixelRatio || 1}x`)
+      // resolution is the backing-pixel scale. The screen stays 1200x1200
+      // logical: calling resize(next, next) would shrink the viewport too and
+      // zoom/clip the model — it is not a resolution change in PIXI.
+      renderer.resolution = resolution
+      renderer.resize(CANVAS, CANVAS)
+      report('info', `live2d buffer ${next}px (resolution ${resolution.toFixed(3)}) for displayed ${Math.round(boxSize())}px @${normalizeDpr(window.devicePixelRatio)}x`)
     } catch (error) {
       report('warn', `live2d buffer resize skipped: ${error?.message || error}`)
     }
