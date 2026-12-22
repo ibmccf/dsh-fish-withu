@@ -1889,6 +1889,10 @@ namespace DshDesktopPet
                 case "open-url":
                     OpenUrl(GetString(message, "url"));
                     break;
+                case "copy":
+                    // Fallback for the OBS overlay address when the page's clipboard API is unavailable.
+                    try { Clipboard.SetText(GetString(message, "text") ?? string.Empty); } catch { }
+                    break;
                 case "hide":
                     Hide();
                     break;

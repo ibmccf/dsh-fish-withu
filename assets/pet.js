@@ -20,6 +20,7 @@ import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
 import { gateSpeechSamples } from './voice-gate.js'
 import { formatHistoryTime, messageHistoryText, pushBubbleHistory } from './bubble-history.js'
 import { LIVE2D_CANVAS, applyTextureFiltering, bufferResolution, dynamicResolutionEnabled, fullBufferSize, normalizeDpr, resolveBufferStep, steppedBufferSize } from './live2d-resolution.js'
+import { overlayPetBox } from './overlay-layout.js'
 
 (() => {
   'use strict'
@@ -29,12 +30,16 @@ import { LIVE2D_CANVAS, applyTextureFiltering, bufferResolution, dynamicResoluti
   if (settingsWindow) document.body.classList.add('native-settings')
   const historyWindow = params.get('view') === 'history'
   if (historyWindow) document.body.classList.add('history-view')
+  // OBS browser-source overlay: display only (pet, speech bubble, transcript); no audio, no input.
+  const overlayWindow = params.get('view') === 'overlay'
+  if (overlayWindow) document.body.classList.add('overlay-view')
   const token = params.get('token') || ''
   const bridge = window.chrome && window.chrome.webview ? window.chrome.webview : null
   const $ = id => document.getElementById(id)
   const els = {
     wrap: $('pet-wrap'), sprite: $('sprite'), canvas: $('live2d'), bubble: $('bubble'),
     bubbleText: $('bubble-text'), bubbleMore: $('bubble-more'), bubbleTail: $('bubble-tail'), menu: $('menu'), panel: $('panel'),
+    voiceBubble: $('voice-bubble'), voiceBubbleText: $('voice-bubble-text'),
     thinking: $('thinking'), thinkingText: $('thinking-text'),
     history: $('history'), historyList: $('history-list'), historyTitle: $('history-title'), historyClose: $('history-close'),
   }
@@ -126,6 +131,10 @@ import { LIVE2D_CANVAS, applyTextureFiltering, bufferResolution, dynamicResoluti
       allowOffscreen: '允许移出屏幕（贴边更近）',
       obsCapture: '允许 OBS 窗口捕获',
       obsCaptureNote: '让桌宠出现在 OBS 的窗口采集列表中；采集方式请选「新版 (WGC)」，独立的提示气泡不在这个窗口里。',
+      overlayNote: '在 OBS 里添加「浏览器」源并粘贴下面的地址，即可看到桌宠、说话气泡和识别文字（只显示：不发声、不能点）。',
+      overlayCopy: '复制 OBS 叠加地址',
+      overlayCopied: '已复制叠加地址：在 OBS 添加「浏览器」源，粘贴到 URL 即可。',
+      overlayCopyFailed: '复制失败，请允许剪贴板访问后重试。',
       resetPosition: '恢复默认位置', hidden: '桌宠已隐藏，可在 DSH 里用 /desktop-pet show 重新显示。',
       queued: '还有 {n} 段', saveFailed: '保存失败：{e}', ttsFailed: '语音失败：{e}', loaded: '已加载：{name}',
       downloadFailed: '下载失败：{e}', clickHint: '点击气泡可跳过当前这段',
@@ -232,6 +241,10 @@ import { LIVE2D_CANVAS, applyTextureFiltering, bufferResolution, dynamicResoluti
       allowOffscreen: 'Allow moving off screen (closer to the edge)',
       obsCapture: 'Allow OBS Window Capture',
       obsCaptureNote: 'List the pet in OBS Window Capture — pick Modern (WGC) as the capture method; the separate bubble windows are not part of this window.',
+      overlayNote: 'Add a Browser source in OBS and paste the address below to see the pet, speech bubbles and transcripts (display only: silent and not clickable).',
+      overlayCopy: 'Copy OBS overlay URL',
+      overlayCopied: 'Overlay URL copied. Add a Browser source in OBS and paste it as the URL.',
+      overlayCopyFailed: 'Copy failed. Allow clipboard access and try again.',
       resetPosition: 'Reset position', hidden: 'Pet hidden. Use /desktop-pet show in DSH to bring it back.',
       queued: '{n} more', saveFailed: 'Save failed: {e}', ttsFailed: 'Voice failed: {e}', loaded: 'Loaded: {name}',
       downloadFailed: 'Download failed: {e}', clickHint: 'Click the bubble to skip this part',
@@ -268,6 +281,7 @@ import { LIVE2D_CANVAS, applyTextureFiltering, bufferResolution, dynamicResoluti
   let queuedPreview = null
   let panelOpen = false
   let panelNote = null
+  let overlayCopyNote = ''
   let bubbleProtectionError = ''
   const bubbleLeadSave = { pending: null, error: '' }
   let ttsTestNote = ''
@@ -435,10 +449,18 @@ import { LIVE2D_CANVAS, applyTextureFiltering, bufferResolution, dynamicResoluti
         if (previousScale !== next.config?.scale) layoutPet()
       } catch (error) { report('error', error) }
     })
-    source.addEventListener('say', event => { if (settingsWindow || historyWindow) return; try { enqueue(JSON.parse(event.data)) } catch (error) { report('error', error) } })
+    source.addEventListener('say', event => { if (settingsWindow || historyWindow || overlayWindow) return; try { enqueue(JSON.parse(event.data)) } catch (error) { report('error', error) } })
     source.addEventListener('thinking', event => { if (settingsWindow || historyWindow) return; try { const data = JSON.parse(event.data); setThinking(data?.active === true, data?.permission === true) } catch {} })
-    source.addEventListener('clear', () => clearQueue())
-    source.addEventListener('effect', event => { try { const data = JSON.parse(event.data); if (data.name === 'pop') clickEffect(); if (data.name === 'open-settings') togglePanel(true) } catch {} })
+    source.addEventListener('clear', () => { if (!overlayWindow) clearQueue() })
+    source.addEventListener('effect', event => { if (overlayWindow) return; try { const data = JSON.parse(event.data); if (data.name === 'pop') clickEffect(); if (data.name === 'open-settings') togglePanel(true) } catch {} })
+    source.addEventListener('overlay-bubble', event => {
+      if (!overlayWindow) return
+      try {
+        const data = JSON.parse(event.data)
+        if (data) applyOverlayBubble(data)
+        else { hideOverlayBubble('speech'); hideOverlayBubble('voice') }
+      } catch {}
+    })
     source.onerror = () => { /* EventSource reconnects on its own */ }
   }
 
@@ -453,6 +475,47 @@ import { LIVE2D_CANVAS, applyTextureFiltering, bufferResolution, dynamicResoluti
     setThinking(next?.status?.thinking?.active === true, next?.status?.thinking?.permission === true)
     // The history window's titles follow the configured language once it arrives.
     if (historyWindow) renderHistory(historyViewEntries, true)
+    // The overlay page replays the bubbles the desktop page reported, including on first connect.
+    if (overlayWindow) applyOverlayBubbles(next?.overlayBubbles)
+  }
+
+  /** Hide one overlay bubble (kind: 'speech' | 'voice'). */
+  function hideOverlayBubble(kind) {
+    const voice = kind === 'voice'
+    const box = voice ? els.voiceBubble : els.bubble
+    const textNode = voice ? els.voiceBubbleText : els.bubbleText
+    box.classList.add('hidden')
+    textNode.textContent = ''
+  }
+
+  /** Apply the full per-kind map carried by the initial state. */
+  function applyOverlayBubbles(map) {
+    if (!overlayWindow) return
+    for (const kind of ['speech', 'voice']) {
+      const data = map?.[kind]
+      if (data && data.visible !== false) applyOverlayBubble(data)
+      else hideOverlayBubble(kind)
+    }
+  }
+
+  /**
+   * Draw the speech / voice bubble reported by the desktop page. The overlay never runs the
+   * speech queue itself: text and visibility come from `overlay-bubble` events (and the initial
+   * state), so its bubble matches the desktop one without re-synthesising audio.
+   */
+  function applyOverlayBubble(data) {
+    if (!overlayWindow || !data) return
+    const voice = data.kind === 'voice'
+    const visible = data.visible !== false && typeof data.text === 'string' && data.text.length > 0
+    const textNode = voice ? els.voiceBubbleText : els.bubbleText
+    const box = voice ? els.voiceBubble : els.bubble
+    if (!visible) {
+      hideOverlayBubble(voice ? 'voice' : 'speech')
+      return
+    }
+    if (textNode.textContent !== data.text) textNode.textContent = data.text
+    if (!voice) els.bubbleMore.classList.add('hidden')
+    box.classList.remove('hidden')
   }
 
   // ---- "思考中...." ---------------------------------------------------------
@@ -496,7 +559,10 @@ import { LIVE2D_CANVAS, applyTextureFiltering, bufferResolution, dynamicResoluti
     const node = els.thinking.style
     node.left = `${x}px`
     node.top = `${y}px`
-    node.fontSize = `${thinkingFontSize(style, wrapWidth)}px`
+    const thinkingSize = thinkingFontSize(style, wrapWidth)
+    node.fontSize = `${overlayWindow && Number(style.fontSize) > 0
+      ? clamp(thinkingSize * boxSize() / Math.max(1, desiredBox()), 1, 96)
+      : thinkingSize}px`
     node.fontFamily = style.fontFamily
     node.color = style.color
     node.textShadow = thinkingTextShadow(style)
@@ -556,16 +622,29 @@ import { LIVE2D_CANVAS, applyTextureFiltering, bufferResolution, dynamicResoluti
     // Bubble geometry and typography come from settings.
     const style = cfg.bubble || {}
     const bubbleStyle = els.bubble.style
-    const align = style.align === 'left' || style.align === 'right' ? style.align : 'center'
-    bubbleStyle.left = align === 'center' ? '50%' : `${Number(style.offsetX) || 0}px`
-    bubbleStyle.right = align === 'right' ? `${Number(style.offsetX) || 0}px` : ''
-    bubbleStyle.top = `${Number(style.offsetY ?? 146) || 0}px`
-    bubbleStyle.transform = align === 'center' ? 'translateX(-50%)' : ''
-    bubbleStyle.fontSize = `${clamp(Number(style.fontSize) || 14, 9, 32)}px`
+    // The overlay lays bubbles out by CSS; the desktop's pixel offsets do not apply there.
+    if (!overlayWindow) {
+      const align = style.align === 'left' || style.align === 'right' ? style.align : 'center'
+      bubbleStyle.left = align === 'center' ? '50%' : `${Number(style.offsetX) || 0}px`
+      bubbleStyle.right = align === 'right' ? `${Number(style.offsetX) || 0}px` : ''
+      bubbleStyle.top = `${Number(style.offsetY ?? 146) || 0}px`
+      bubbleStyle.transform = align === 'center' ? 'translateX(-50%)' : ''
+    }
+    // The overlay fills whatever browser-source size OBS gives it; keep the desktop's proportions.
+    const overlayFontScale = overlayWindow ? boxSize() / Math.max(1, desiredBox()) : 1
+    const bubbleFontSize = clamp((Number(style.fontSize) || 14) * overlayFontScale, 9, 64)
+    bubbleStyle.fontSize = `${bubbleFontSize}px`
     bubbleStyle.fontFamily = style.fontFamily || ''
     bubbleStyle.color = style.color || ''
     bubbleStyle.background = style.background || ''
     els.bubbleTail.style.background = style.background || ''
+    if (els.voiceBubble) {
+      const voiceStyle = els.voiceBubble.style
+      voiceStyle.fontSize = `${bubbleFontSize}px`
+      voiceStyle.fontFamily = style.fontFamily || ''
+      voiceStyle.color = style.color || ''
+      voiceStyle.background = style.background || ''
+    }
     // The bubble's position and style travel with the text, so a changed anchor, offset or font only
     // showed up the next time a bubble appeared. Re-place whatever is on screen right now.
     if (shownBubbles.speech) hostBubble('speech', shownBubbles.speech, true)
@@ -628,6 +707,10 @@ import { LIVE2D_CANVAS, applyTextureFiltering, bufferResolution, dynamicResoluti
    * clipped at the top for a frame instead of her staying small and then jumping.
    */
   function boxSize() {
+    if (overlayWindow) {
+      // The OBS browser source is the frame: the pet fills its lower part, leaving room for bubbles.
+      return overlayPetBox(window.innerWidth, window.innerHeight, BOX_MIN)
+    }
     const target = desiredBox()
     if (performance.now() < resizeHoldUntil) return Math.max(BOX_MIN, target)
     // Afterwards the window is the truth: a host that clamped the request (stale maximum, monitor
@@ -778,7 +861,7 @@ import { LIVE2D_CANVAS, applyTextureFiltering, bufferResolution, dynamicResoluti
    * once, so the saved number is the size she actually is.
    */
   function alignScaleToScreen() {
-    if (!cfg || settingsWindow || heldRanges.size > 0) return
+    if (!cfg || settingsWindow || overlayWindow || heldRanges.size > 0) return
     // The host's work area is the exact number; window.screen is only trusted when there is no host
     // to ask (the plain browser preview), because a WebView2 screen report can be the physical size.
     if (bridge && !(hostView.maxW > 0 && hostView.maxH > 0)) return
@@ -1416,7 +1499,7 @@ import { LIVE2D_CANVAS, applyTextureFiltering, bufferResolution, dynamicResoluti
   // reported and her gaze falls back to the front after a while. Ask for the position a few times a
   // second instead, so a parked pointer keeps her attention and a distant one still releases it.
   window.setInterval(() => {
-    if (!cfg || panelOpen || press || !live2d.model) return
+    if (!cfg || panelOpen || press || !live2d.model || overlayWindow) return
     if (clamp(Number(cfg.physics?.gaze ?? 0.4), 0, 2) <= 0) return
     sendHost({ t: 'cursor-query' })
   }, 400)
@@ -1769,6 +1852,7 @@ import { LIVE2D_CANVAS, applyTextureFiltering, bufferResolution, dynamicResoluti
       shownBubbles[kind] = text || ''
       if (kind === 'voice') shownBubbles.wave = wave === true
     }
+    publishOverlayBubble(kind, text, visible, wave)
     const anchor = bubbleAnchor(kind)
     const style = cfg.bubble || {}
     // One bubble shows the whole line (it wraps); only this budget can stop it growing. The input
@@ -1791,6 +1875,25 @@ import { LIVE2D_CANVAS, applyTextureFiltering, bufferResolution, dynamicResoluti
       background: style.background || '',
       fontFamily: style.fontFamily || '',
     })
+  }
+
+  let overlayPublishTimer = 0
+  let overlayPublishPending = null
+
+  /**
+   * Mirror the bubble the desktop page is showing to the OBS overlay pages. The typewriter reveal
+   * calls this on every step, so coalesce to at most one small loopback POST per ~50 ms.
+   */
+  function publishOverlayBubble(kind, text, visible, wave) {
+    if (overlayWindow || !bridge) return
+    overlayPublishPending = { kind, text: text || '', visible: visible !== false, wave: wave === true }
+    if (overlayPublishTimer) return
+    overlayPublishTimer = setTimeout(() => {
+      overlayPublishTimer = 0
+      const data = overlayPublishPending
+      overlayPublishPending = null
+      if (data) api('overlay-bubble', data).catch(() => {})
+    }, 50)
   }
 
   function setBubbleText(text) {
@@ -2905,6 +3008,7 @@ import { LIVE2D_CANVAS, applyTextureFiltering, bufferResolution, dynamicResoluti
   }
 
   function syncWake() {
+    if (overlayWindow) return   // the overlay is display only: never open the microphone
     const wanted = wakeOn() && wakePhrase()
     const searchKey = wakeSearchKey()
     if (searchKey !== wake.searchKey) {
@@ -3134,6 +3238,7 @@ import { LIVE2D_CANVAS, applyTextureFiltering, bufferResolution, dynamicResoluti
   // The region is window geometry, so the host owns it: switching the clip off has to be said out
   // loud, otherwise the last shape stays applied and the page cannot undo it from the DOM side.
   function syncTouchMask() {
+    if (overlayWindow) return   // the overlay has no native window region to clip
     const wanted = cfg?.live2d?.touchMask !== false
     if (wanted === touchMaskOn) return
     touchMaskOn = wanted
@@ -3193,7 +3298,7 @@ import { LIVE2D_CANVAS, applyTextureFiltering, bufferResolution, dynamicResoluti
     }
   }
 
-  window.setInterval(sampleTouchMask, 350)
+  window.setInterval(() => { if (!overlayWindow) sampleTouchMask() }, 350)
 
   // ---- right-click menu ---------------------------------------------------
 
@@ -3601,6 +3706,22 @@ import { LIVE2D_CANVAS, applyTextureFiltering, bufferResolution, dynamicResoluti
     const obsCaptureBox = checkbox(cfg.obsCapture === true, value => save({ obsCapture: value }))
     obsCaptureBox.checked = cfg.obsCapture === true
     push(row(t('obsCapture'), obsCaptureBox, t('obsCaptureNote')))
+    // OBS browser-source overlay: display-only page showing the pet, bubbles and transcripts.
+    push(el('div', { class: 'note', text: t('overlayNote') }))
+    push(el('div', { class: 'btns' }, [el('button', {
+      type: 'button', text: t('overlayCopy'),
+      onclick: async () => {
+        try {
+          const result = await api('overlay-url')
+          let copied = false
+          try { await navigator.clipboard.writeText(result.url); copied = true } catch {}
+          if (!copied) copied = sendHost({ t: 'copy', text: result.url })
+          overlayCopyNote = copied ? t('overlayCopied') : t('overlayCopyFailed')
+        } catch { overlayCopyNote = t('overlayCopyFailed') }
+        if (panelOpen) renderPanel()
+      },
+    })]))
+    if (overlayCopyNote) push(el('div', { class: 'note', role: 'status', text: overlayCopyNote }))
 
     // Bubble
     section('bubble', t('sBubble'))
@@ -4148,7 +4269,12 @@ import { LIVE2D_CANVAS, applyTextureFiltering, bufferResolution, dynamicResoluti
   } else {
     mountSprite()
     sendHost({ t: 'contextmenu', v: false })
-    api('hello', { userAgent: navigator.userAgent, webgl: !!document.createElement('canvas').getContext('webgl'), viewport: `${window.innerWidth}x${window.innerHeight}@${window.devicePixelRatio}` }).catch(() => {})
+    api('hello', {
+      view: overlayWindow ? 'overlay' : 'pet',
+      userAgent: navigator.userAgent,
+      webgl: !!document.createElement('canvas').getContext('webgl'),
+      viewport: `${window.innerWidth}x${window.innerHeight}@${window.devicePixelRatio}`,
+    }).catch(() => {})
   }
   api('state').then(next => { applyState(next); layoutPet(); reportHostInfo() }).catch(error => report('error', `state: ${error.message}`))
   connectEvents()

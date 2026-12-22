@@ -20,6 +20,7 @@ import { matchWakeWord } from './lib/wake-word.js'
 import { createRestartRequest } from './lib/restart.js'
 import { agentIsRunning, approvalSessionId, createApprovalTracker, createRunningTracker, createWebSelection, FOLLOW_WEB_SELECTION, hasPendingApproval, legacyVoiceDestination, registerSelectionReports, submitToWebSelection, webVoiceDestination } from './lib/voice-routing.js'
 import { isFillerOnlyTranscript } from './lib/voice-gate.js'
+import { overlayBubbleFrom } from './lib/overlay-bubble.js'
 
 export const name = 'fish-withu'
 export { Config }
@@ -64,6 +65,9 @@ export function apply(ctx, config) {
   // Sessions blocked on a permission approval, counted per in-flight request.
   const approvalTracker = createApprovalTracker()
   let lastThinking = { active: false, sessionId: null, permission: false }
+  // The bubbles the desktop page is currently showing (one per kind); the OBS overlay page
+  // replays them. null means that bubble is hidden (or has not been reported yet).
+  let lastOverlayBubbles = { speech: null, voice: null }
   const live2d = new Live2d(dataDir, { unzip: (source, destination) => runUnzip(runtime.executable, source, destination) })
 
   const recentLogs = []
@@ -89,6 +93,7 @@ export function apply(ctx, config) {
 
   const state = () => ({
     config: runtime.snapshot,
+    overlayBubbles: lastOverlayBubbles,
     status: {
       platform: process.platform,
       running: runtime.helper !== null,
@@ -1058,7 +1063,25 @@ export function apply(ctx, config) {
     'asr-credential': body => manageAsrCredential(ctx.get('credentials'), body),
     'asr-deepseek-status': () => describeDeepseekAsrKey(ctx.get('credentials')),
     state: () => state(),
-    hello: body => { runtime.pageReady = true; log('info', `pet page connected (webgl=${body.webgl === true} viewport=${body.viewport ?? '?'})`); return { ok: true } },
+    hello: body => {
+      // The overlay is a second viewer, not the desktop page: it must not make "page ready" true.
+      if (body.view !== 'overlay') runtime.pageReady = true
+      log('info', `pet page connected (${body.view === 'overlay' ? 'overlay ' : ''}webgl=${body.webgl === true} viewport=${body.viewport ?? '?'})`)
+      // A (re)loaded desktop page starts with no bubble; do not leave a stale one on the overlay.
+      if (body.view !== 'overlay' && (lastOverlayBubbles.speech || lastOverlayBubbles.voice)) {
+        lastOverlayBubbles = { speech: null, voice: null }
+        broadcast('overlay-bubble', null)
+      }
+      return { ok: true }
+    },
+    // The desktop page mirrors its speech / voice bubble here; every overlay page follows it.
+    'overlay-bubble': body => {
+      const bubble = overlayBubbleFrom(body)
+      lastOverlayBubbles = { ...lastOverlayBubbles, [bubble.kind]: bubble.visible ? bubble : null }
+      broadcast('overlay-bubble', bubble)
+      return { ok: true }
+    },
+    'overlay-url': () => ({ url: runtime.server ? `${runtime.server.url}?view=overlay&token=${token}` : '' }),
     say: body => say(body.text, { interrupt: body.interrupt === true }),
     clear: () => { clear(); return { ok: true } },
     click: () => ({ ok: true }),

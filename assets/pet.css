@@ -476,3 +476,35 @@ fieldset.collapse-body:disabled { opacity: 0.55; }
   cursor: pointer;
 }
 #panel-foot button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+
+/* ---- OBS browser-source overlay (view=overlay) --------------------------- */
+/* The overlay page draws the transcript bubble in-page (the desktop host uses a separate
+   native window for it). Shown only when the overlay reports a voice bubble. */
+#voice-bubble {
+  position: absolute;
+  left: 50%;
+  top: 62%;
+  transform: translate(-50%, -50%);
+  width: fit-content;
+  min-width: 0;
+  max-width: calc(100% - 24px);
+  max-height: 40%;
+  padding: 10px 12px 9px;
+  background: var(--bubble);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  box-shadow: 0 6px 18px var(--shadow);
+  overflow: hidden auto;
+  scrollbar-width: none;
+  z-index: 4;
+}
+#voice-bubble::-webkit-scrollbar { width: 0; height: 0; }
+#voice-bubble-text { white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere; }
+
+/* Overlay: display only. No menus, no pointer input; the pet fills the source. */
+.overlay-view #menu,
+.overlay-view #panel,
+.overlay-view #history { display: none !important; }
+.overlay-view #stage { pointer-events: none; }
+.overlay-view #bubble { top: 12px; max-height: 55%; animation: none; }
