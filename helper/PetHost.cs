@@ -524,7 +524,7 @@ namespace DshDesktopPet
                     switch (GetString(message, "t")) {
                         case "close-settings": window.Close(); break;
                         case "speak": _settingsSpeech = true; HandlePageMessage(message); break;
-                        case "hide": case "open-url": case "stop-speech": case "pick-folder": HandlePageMessage(message); break;
+                        case "hide": case "open-url": case "stop-speech": case "pick-folder": case "copy": HandlePageMessage(message); break;
                         // Dragging the size slider previews on her real window; the dialog is not the
                         // window, so it cannot do this itself.
                         case "resize": Resize(GetDouble(message, "w", Width), GetDouble(message, "h", Height)); break;
@@ -1908,7 +1908,8 @@ namespace DshDesktopPet
                     break;
                 case "copy":
                     // Fallback for the OBS overlay address when the page's clipboard API is unavailable.
-                    try { Clipboard.SetText(GetString(message, "text") ?? string.Empty); } catch { }
+                    bool copied = TrySetClipboardText(GetString(message, "text") ?? string.Empty);
+                    PostToPage(new Dictionary<string, object> { { "t", "copy-result" }, { "id", GetString(message, "id") }, { "ok", copied } });
                     break;
                 case "hide":
                     Hide();
@@ -2012,7 +2013,7 @@ namespace DshDesktopPet
             try
             {
                 string type = GetString(payload, "t");
-                if (_settingsWeb != null && (type == "folder" || (_settingsSpeech && (type == "speech-end" || type == "speech-start"))))
+                if (_settingsWeb != null && (type == "folder" || type == "copy-result" || (_settingsSpeech && (type == "speech-end" || type == "speech-start"))))
                 {
                     _settingsWeb.CoreWebView2.PostWebMessageAsJson(Serializer.Serialize(payload));
                     if (type == "speech-end") _settingsSpeech = false;
@@ -2020,6 +2021,18 @@ namespace DshDesktopPet
                 else if (_web.CoreWebView2 != null) _web.CoreWebView2.PostWebMessageAsJson(Serializer.Serialize(payload));
             }
             catch { }
+        }
+
+        private static bool TrySetClipboardText(string text)
+        {
+            // Another process may briefly hold the clipboard open (e.g. a clipboard manager); retry a few times.
+            for (int attempt = 0; attempt < 4; attempt++)
+            {
+                try { Clipboard.SetText(text); return true; }
+                catch (ExternalException) { if (attempt < 3) Thread.Sleep(30); }
+                catch { return false; }
+            }
+            return false;
         }
 
         private static void Emit(string type, Dictionary<string, object> extra)

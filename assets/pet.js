@@ -21,6 +21,7 @@ import { gateSpeechSamples } from './voice-gate.js'
 import { formatHistoryTime, messageHistoryText, pushBubbleHistory } from './bubble-history.js'
 import { LIVE2D_CANVAS, applyTextureFiltering, bufferResolution, dynamicResolutionEnabled, fullBufferSize, normalizeDpr, resolveBufferStep, steppedBufferSize } from './live2d-resolution.js'
 import { overlayPetBox } from './overlay-layout.js'
+import { copyTextToClipboard } from './clipboard.js'
 
 (() => {
   'use strict'
@@ -3712,10 +3713,8 @@ import { overlayPetBox } from './overlay-layout.js'
       type: 'button', text: t('overlayCopy'),
       onclick: async () => {
         try {
-          const result = await api('overlay-url')
-          let copied = false
-          try { await navigator.clipboard.writeText(result.url); copied = true } catch {}
-          if (!copied) copied = sendHost({ t: 'copy', text: result.url })
+          const result = await api('overlay-url', {})
+          const copied = await copyTextToClipboard(result?.url, { bridge })
           overlayCopyNote = copied ? t('overlayCopied') : t('overlayCopyFailed')
         } catch { overlayCopyNote = t('overlayCopyFailed') }
         if (panelOpen) renderPanel()

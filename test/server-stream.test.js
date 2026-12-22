@@ -90,3 +90,29 @@ test('closing the page connection aborts the upstream TTS request', async () => 
     await server.close()
   }
 })
+
+test('overlay-url is reachable by both GET and POST with the token', async () => {
+  const server = await createPetServer({
+    assetsDir: process.cwd(),
+    token: 't',
+    handlers: {
+      state: () => ({}),
+      'overlay-url': () => ({ url: 'http://127.0.0.1:1234/pet/?view=overlay&token=t' }),
+    },
+    log: () => {},
+  })
+  try {
+    const getRes = await fetch(`${server.url}api/overlay-url?token=t`)
+    assert.equal(getRes.status, 200)
+    assert.equal((await getRes.json()).url, 'http://127.0.0.1:1234/pet/?view=overlay&token=t')
+
+    const postRes = await fetch(`${server.url}api/overlay-url?token=t`, { method: 'POST', body: '{}' })
+    assert.equal(postRes.status, 200)
+    assert.equal((await postRes.json()).url, 'http://127.0.0.1:1234/pet/?view=overlay&token=t')
+
+    const anon = await fetch(`${server.url}api/overlay-url`)
+    assert.equal(anon.status, 401)
+  } finally {
+    await server.close()
+  }
+})
