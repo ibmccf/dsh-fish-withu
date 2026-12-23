@@ -3352,22 +3352,13 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
 
   async function startListening() {
     if (talk.active || talk.busy || (!press && !talk.fromMic)) return
-    if (preventsBubbleInterrupt() && talking) {
-      talk.fromMic = false
-      if (voiceInput) { finishVoiceInput(''); setVoiceStatus(t('micWaitForSpeech')); voiceStatusTimer = setTimeout(() => setVoiceStatus(''), 3500) }
-      else showVoiceBubble(t('micWaitForSpeech'), 3500)
-      return
-    }
     try {
       const stream = await openMicrophone({ autoGainControl: true })
       // The press may have ended while the permission dialog was up.
-      if ((!press && !talk.fromMic) || (preventsBubbleInterrupt() && talking)) {
+      if (!press && !talk.fromMic) {
         stream.getTracks().forEach(track => track.stop())
         talk.fromMic = false
-        if (voiceInput && voiceInput.recording) {
-          finishVoiceInput('')
-          if (press) { setVoiceStatus(t('micWaitForSpeech')); voiceStatusTimer = setTimeout(() => setVoiceStatus(''), 3500) }
-        } else if (press) showVoiceBubble(t('micWaitForSpeech'), 3500)
+        if (voiceInput && voiceInput.recording) finishVoiceInput('')
         return
       }
       const context = new (window.AudioContext || window.webkitAudioContext)()
@@ -3376,9 +3367,9 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       const node = context.createScriptProcessor(4096, 1, 1)
       talk.chunks = []
       node.onaudioprocess = event => {
-        // Never record her own voice: the microphone would otherwise pick up the "我在听" cue and the
-        // recogniser would transcribe her instead of the user.
-        if (!talk.active || talking) return
+        // "Bubble prevent-interrupt" is about output queuing only: it must never stop the user
+        // from speaking while she is talking. Record even while `talking` is true.
+        if (!talk.active) return
         const buffer = event.inputBuffer.getChannelData(0)
         talk.chunks.push(new Float32Array(buffer))
         // Mic-button dictation ends on its own: after speech, 1.2 s of silence (or 8 s with no
