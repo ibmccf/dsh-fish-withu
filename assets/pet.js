@@ -84,7 +84,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       ttsModifyNote: 'MiniMax 声音效果器滑杆，0 为原声、不发送该项。',
       ttsTextNorm: '高质量归一化', ttsTextNormNote: '数字、日期等朗读更准，延迟略高；仅 HD 非流式生效。',
       ttsSubtitle: '字幕时间戳', ttsSubtitleNote: '请求词级时间戳，让气泡文字跟语音对齐；仅 HD。',
-      ttsStream: '流式生成（边合成边播）', ttsStreamNote: '文字仍一次完整提交，音频分片到达就播放；流式时不发送 HD 音色修饰、字幕对齐和高质量归一化。在桌宠窗口中由宿主进程播放时（OBS 窗口采集需要），会自动改用整段合成。',
+      ttsStream: '流式生成（边合成边播）', ttsStreamNote: '文字仍一次完整提交，音频分片到达就播放；流式时不发送 HD 音色修饰、字幕对齐和高质量归一化。',
       ttsGroupIdNote: 'MiniMax GroupId，可留空。',
       ttsEmotion: '情绪', ttsEmotionDefault: '跟随音色默认', ttsEmotionHappy: '开心', ttsEmotionSad: '悲伤', ttsEmotionAngry: '生气',
       ttsEmotionFearful: '害怕', ttsEmotionDisgusted: '厌恶', ttsEmotionSurprised: '惊讶', ttsEmotionCalm: '平静',
@@ -196,7 +196,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       ttsModifyNote: 'MiniMax voice-effect sliders; 0 is the original sound and is not sent.',
       ttsTextNorm: 'HQ text normalization', ttsTextNormNote: 'More accurate number/date reading, slightly slower; HD non-streaming only.',
       ttsSubtitle: 'Subtitle timestamps', ttsSubtitleNote: 'Requests word-level timestamps so the bubble text tracks the speech; HD only.',
-      ttsStream: 'Streamed synthesis (play while generating)', ttsStreamNote: 'The text is still one complete request; audio plays as chunks arrive. HD voice effects, subtitle alignment and HQ normalization are not sent while streaming. When the desktop host plays audio (needed for OBS window capture), the clip is synthesized as a whole instead.',
+      ttsStream: 'Streamed synthesis (play while generating)', ttsStreamNote: 'The text is still one complete request; audio plays as chunks arrive. HD voice effects, subtitle alignment and HQ normalization are not sent while streaming.',
       ttsGroupIdNote: 'Optional MiniMax GroupId.',
       ttsEmotion: 'Emotion', ttsEmotionDefault: "Voice default", ttsEmotionHappy: 'Happy', ttsEmotionSad: 'Sad', ttsEmotionAngry: 'Angry',
       ttsEmotionFearful: 'Fearful', ttsEmotionDisgusted: 'Disgusted', ttsEmotionSurprised: 'Surprised', ttsEmotionCalm: 'Calm',
@@ -2152,6 +2152,118 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     }
   }
 
+  /** Append one chunk's loudness envelope (33 ms RMS frames, normalised per chunk) to the mouth timeline. */
+  function appendMouthFrames(mouth, samples, rate) {
+    const step = Math.max(1, Math.round((rate * mouth.stepMs) / 1000))
+    const count = Math.max(1, Math.ceil(samples.length / step))
+    const frames = new Float32Array(count)
+    for (let index = 0; index < count; index++) {
+      const from = index * step
+      const to = Math.min(from + step, samples.length)
+      let sum = 0
+      for (let i = from; i < to; i++) sum += samples[i] * samples[i]
+      frames[index] = Math.sqrt(sum / Math.max(1, to - from))
+    }
+    const sorted = Float32Array.from(frames).sort()
+    const loud = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))] || 0
+    const floor = loud * 0.06
+    for (let index = 0; index < count; index++) {
+      frames[index] = loud > 1e-6 ? clamp((frames[index] - floor) / (loud - floor), 0, 1) : 0
+    }
+    const merged = new Float32Array(mouth.frames.length + count)
+    merged.set(mouth.frames, 0)
+    merged.set(frames, mouth.frames.length)
+    mouth.frames = merged
+  }
+
+  function bytesToBase64(bytes) {
+    let binary = ''
+    const chunk = 0x8000
+    for (let i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, Math.min(bytes.length, i + chunk)))
+    }
+    return btoa(binary)
+  }
+
+  /**
+   * Stream a MiniMax PCM response through PetHost's waveOut player: each chunk is
+   * loudness-scaled here, then queued on the host so sound starts before synthesis
+   * finishes and is owned by PetHost.exe (OBS window audio capture records it).
+   * Returns null when the host stream cannot start so the caller can fall back.
+   */
+  async function playHostStreamingSpeech(prepared, volume, { onProgress, onStart, signal } = {}) {
+    if (!prepared?.response) return playHttpSpeech(prepared, volume, { onProgress, onStart, signal })
+    if (!bridge) return null
+    signal?.throwIfAborted()
+    const { response, rate } = prepared
+    const id = `hs${++idCounter}`
+    const decoder = createPcm16Decoder()
+    const mouth = { frames: new Float32Array(0), stepMs: 33, startedAt: 0 }
+    audioMouth = mouth
+    const started = waitSpeechStart(id, 6000)
+    const ended = waitSpeech(id, 600000)
+    const abort = () => { sendHost({ t: 'stop-audio' }) }
+    signal?.addEventListener('abort', abort, { once: true })
+    let sent = false
+    let totalSamples = 0
+    const tick = () => {
+      if (audioMouth !== mouth) return
+      const elapsed = performance.now() - mouth.startedAt
+      const index = Math.floor(elapsed / mouth.stepMs)
+      mouthLevel = index < mouth.frames.length ? mouth.frames[index] : 0
+      onProgress?.(totalSamples / rate, elapsed / 1000)
+      requestAnimationFrame(tick)
+    }
+    try {
+      sent = sendHost({ t: 'audio-stream-open', id, rate, channels: 1 })
+      if (!sent) return null
+      // Start the mouth clock (and the reveal cues) when the host reports the first sound.
+      started.then(began => {
+        if (!began || audioMouth !== mouth) return
+        mouth.startedAt = performance.now()
+        onStart?.()
+        tick()
+      })
+      const reader = response.body?.getReader()
+      if (!reader) throw new Error('audio stream unavailable')
+      for (;;) {
+        const { value, done } = await reader.read()
+        signal?.throwIfAborted()
+        if (done) break
+        const samples = decoder.push(value)
+        if (!samples.length) continue
+        let squares = 0
+        for (let i = 0; i < samples.length; i++) squares += samples[i] * samples[i]
+        const rms = Math.sqrt(squares / samples.length)
+        const gain = clamp((rms > 1e-5 ? clamp(0.16 / rms, 1, 12) : 1) * volume, 0, 12)
+        const pcm = new Uint8Array(samples.length * 2)
+        const view = new DataView(pcm.buffer)
+        const denom = Math.tanh(1.6)
+        for (let i = 0; i < samples.length; i++) {
+          const shaped = Math.tanh(samples[i] * gain * 1.6) / denom
+          view.setInt16(i * 2, Math.round(Math.max(-1, Math.min(1, shaped)) * 32767), true)
+        }
+        appendMouthFrames(mouth, samples, rate)
+        totalSamples += samples.length
+        sendHost({ t: 'audio-stream-chunk', id, pcm: bytesToBase64(pcm) })
+      }
+      sendHost({ t: 'audio-stream-end', id })
+      const began = await started
+      if (!began) return null
+      const ok = await ended
+      if (signal && !signal.aborted && ok !== true) return null
+      return totalSamples / rate
+    } catch (error) {
+      if (signal?.aborted) throw error
+      return null
+    } finally {
+      signal?.removeEventListener('abort', abort)
+      if (audioMouth === mouth) { audioMouth = null; mouthLevel = 0 }
+      if (!sent) { speechWaiters.delete(id); speechStartWaiters.delete(id) }
+      if (sent) sendHost({ t: 'stop-audio' })
+    }
+  }
+
   async function speakChunk(chunk, playback = {}) {
     const tts = cfg.tts || {}
     // What the voice reads may differ from what the bubble shows: `speech` keeps the sound markers
@@ -2179,21 +2291,38 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     }
     if (usesHttpSpeech(tts)) {
       try {
-        // In the desktop host, audio must play in PetHost.exe so OBS window capture
-        // (which records the window's own process) can hear it; the streamed path
-        // plays in the WebView2 renderer process, so fall back to the whole clip.
-        if (tts.mode === 'minimax' && tts.stream === true && !bridge) {
+        if (tts.mode === 'minimax' && tts.stream === true) {
           const voiceKey = speechVoiceKey(tts)
-          const cached = playback.signal ? await speechLookahead.take(chunk, voiceKey, playback.signal) : null
-          playback.signal?.throwIfAborted()
-          const prepared = cached ?? await openStreamingSpeech(chunk, playback.signal)
-          playback.signal?.throwIfAborted()
-          if (playback.signal && voiceKey === speechVoiceKey(cfg.tts)) speechLookahead.prime(playback.next, voiceKey)
-          const seconds = await playStreamingSpeech(prepared, volume, {
-            ...playback,
-            onStart: (subtitles) => { setTalking(true); playback.onStart?.(subtitles ?? prepared.subtitles) },
-          })
-          return { seconds: Number(seconds) || 0 }
+          let prepared = null
+          try {
+            const cached = playback.signal ? await speechLookahead.take(chunk, voiceKey, playback.signal) : null
+            playback.signal?.throwIfAborted()
+            prepared = cached ?? await openStreamingSpeech(chunk, playback.signal)
+            playback.signal?.throwIfAborted()
+            if (playback.signal && voiceKey === speechVoiceKey(cfg.tts)) speechLookahead.prime(playback.next, voiceKey)
+            const options = {
+              ...playback,
+              onStart: (subtitles) => { setTalking(true); playback.onStart?.(subtitles ?? prepared.subtitles) },
+            }
+            let seconds
+            if (bridge) {
+              seconds = await playHostStreamingSpeech(prepared, volume, options)
+            } else {
+              seconds = await playStreamingSpeech(prepared, volume, options)
+            }
+            if (seconds !== null) return { seconds: Number(seconds) || 0 }
+            throw new Error('stream playback did not start')
+          } catch (streamError) {
+            if (playback.signal?.aborted) throw streamError
+            report('warn', `stream tts fallback: ${streamError && streamError.message || streamError}`)
+            const fallback = await prepareHttpSpeech(chunk, playback.signal)
+            playback.signal?.throwIfAborted()
+            const seconds = await playHttpSpeech(fallback, volume, {
+              ...playback,
+              onStart: () => { setTalking(true); playback.onStart?.(fallback.subtitles) },
+            })
+            return { seconds: Number(seconds) || 0 }
+          }
         }
         const voiceKey = speechVoiceKey(tts)
         const cached = playback.signal ? await speechLookahead.take(chunk, voiceKey, playback.signal) : null
@@ -2234,7 +2363,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
   // early (its chunks wait in the response) and a plain HTTP clip is fetched as before.
   const speechLookahead = createSpeechLookahead((chunk, signal) => {
     const current = cfg?.tts || {}
-    return !bridge && current.mode === 'minimax' && current.stream === true
+    return current.mode === 'minimax' && current.stream === true
       ? openStreamingSpeech(chunk, signal)
       : prepareHttpSpeech(chunk, signal)
   })

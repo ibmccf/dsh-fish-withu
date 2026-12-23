@@ -141,6 +141,54 @@ namespace DshDesktopPet
 
         [DllImport("user32.dll")]
         internal static extern bool InvalidateRect(IntPtr hWnd, IntPtr rect, bool erase);
+
+        // ---- streaming audio (winmm waveOut) -----------------------------------
+        internal delegate void WaveOutProc(IntPtr hwo, uint uMsg, IntPtr dwInstance, IntPtr dwParam1, IntPtr dwParam2);
+
+        [DllImport("winmm.dll")]
+        internal static extern int waveOutOpen(out IntPtr hwo, IntPtr uDeviceID, ref WAVEFORMATEX pwfx, WaveOutProc dwCallback, IntPtr dwInstance, uint fdwOpen);
+
+        [DllImport("winmm.dll")]
+        internal static extern int waveOutPrepareHeader(IntPtr hwo, IntPtr pwh, int cbwh);
+
+        [DllImport("winmm.dll")]
+        internal static extern int waveOutWrite(IntPtr hwo, IntPtr pwh, int cbwh);
+
+        [DllImport("winmm.dll")]
+        internal static extern int waveOutUnprepareHeader(IntPtr hwo, IntPtr pwh, int cbwh);
+
+        [DllImport("winmm.dll")]
+        internal static extern int waveOutReset(IntPtr hwo);
+
+        [DllImport("winmm.dll")]
+        internal static extern int waveOutClose(IntPtr hwo);
+
+        [StructLayout(LayoutKind.Sequential, Pack = 1)]
+        internal struct WAVEFORMATEX
+        {
+            public ushort wFormatTag;
+            public ushort nChannels;
+            public uint nSamplesPerSec;
+            public uint nAvgBytesPerSec;
+            public ushort nBlockAlign;
+            public ushort wBitsPerSample;
+            public ushort cbSize;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct WAVEHDR
+        {
+            public IntPtr lpData;
+            public uint dwBufferLength;
+            public uint dwBytesRecorded;
+            public IntPtr dwUser;
+            public uint dwFlags;
+            public uint dwLoops;
+            public IntPtr lpNext;
+            public IntPtr reserved;
+        }
+
+        internal const uint WHDR_DONE = 0x00000001;
     }
 
     /// <summary>
@@ -410,6 +458,14 @@ namespace DshDesktopPet
         private string _clipFile;
         private string _clipId;
         private object _clipToken;
+        // Streaming PCM playback (MiniMax stream): waveOut queue filled chunk by chunk.
+        private sealed class WaveBuffer { public IntPtr Data; public IntPtr Header; }
+        private IntPtr _waveOut = IntPtr.Zero;
+        private string _waveId;
+        private bool _waveEnded;
+        private bool _waveStarted;
+        private readonly List<WaveBuffer> _waveBuffers = new List<WaveBuffer>();
+        private DispatcherTimer _waveTimer;
 
         private IntPtr _hwnd;
         private SpeechSynthesizer _synth;
@@ -1814,6 +1870,133 @@ namespace DshDesktopPet
             object token;
             lock (_audioLock) token = _clipToken;
             if (token != null) FinishClip(token, false, "stopped");
+            if (_waveOut != IntPtr.Zero) FinishWave(false, "stopped");
+        }
+
+        // ---- streaming PCM playback (winmm waveOut) ---------------------------
+        // The page feeds PCM16 chunks as they arrive from MiniMax; each chunk is queued
+        // on waveOut so audio starts before the whole clip has been synthesized. Playback
+        // happens in PetHost.exe, which is the process OBS window capture records.
+
+        private void AudioStreamOpen(string id, double rate, double channels)
+        {
+            if (string.IsNullOrEmpty(id)) return;
+            StopAudio();
+            int ch = (int)Math.Round(channels);
+            if (ch < 1 || ch > 2) ch = 1;
+            int hz = (int)Math.Round(rate);
+            if (hz < 8000 || hz > 96000) hz = 32000;
+            var fmt = new Native.WAVEFORMATEX();
+            fmt.wFormatTag = 1;
+            fmt.nChannels = (ushort)ch;
+            fmt.nSamplesPerSec = (uint)hz;
+            fmt.wBitsPerSample = 16;
+            fmt.nBlockAlign = (ushort)(ch * 2);
+            fmt.nAvgBytesPerSec = (uint)(hz * ch * 2);
+            fmt.cbSize = 0;
+            IntPtr handle;
+            int mmr = Native.waveOutOpen(out handle, new IntPtr(-1), ref fmt, null, IntPtr.Zero, 0);
+            if (mmr != 0)
+            {
+                Emit("log", new Dictionary<string, object> { { "level", "warn" }, { "m", "waveOutOpen failed: " + mmr } });
+                PostToPage(new Dictionary<string, object> { { "t", "speech-end" }, { "id", id }, { "ok", false }, { "error", "waveOutOpen " + mmr } });
+                return;
+            }
+            _waveOut = handle;
+            _waveId = id;
+            _waveEnded = false;
+            _waveStarted = false;
+            _waveBuffers.Clear();
+            _waveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(40) };
+            _waveTimer.Tick += delegate { CheckWaveBuffers(); };
+            _waveTimer.Start();
+        }
+
+        private void AudioStreamChunk(string id, string base64)
+        {
+            if (_waveOut == IntPtr.Zero || id != _waveId || string.IsNullOrEmpty(base64)) return;
+            byte[] pcm;
+            try { pcm = Convert.FromBase64String(base64); }
+            catch { return; }
+            int length = pcm.Length & ~1;
+            if (length <= 0) return;
+            IntPtr data = Marshal.AllocHGlobal(length);
+            Marshal.Copy(pcm, 0, data, length);
+            var hdr = new Native.WAVEHDR();
+            hdr.lpData = data;
+            hdr.dwBufferLength = (uint)length;
+            int hdrSize = Marshal.SizeOf(typeof(Native.WAVEHDR));
+            IntPtr hdrPtr = Marshal.AllocHGlobal(hdrSize);
+            Marshal.StructureToPtr(hdr, hdrPtr, false);
+            int r = Native.waveOutPrepareHeader(_waveOut, hdrPtr, hdrSize);
+            if (r == 0) r = Native.waveOutWrite(_waveOut, hdrPtr, hdrSize);
+            if (r != 0)
+            {
+                try { Native.waveOutUnprepareHeader(_waveOut, hdrPtr, hdrSize); } catch { }
+                Marshal.FreeHGlobal(data);
+                Marshal.FreeHGlobal(hdrPtr);
+                return;
+            }
+            _waveBuffers.Add(new WaveBuffer { Data = data, Header = hdrPtr });
+            if (!_waveStarted)
+            {
+                _waveStarted = true;
+                Emit("speech-start", new Dictionary<string, object> { { "id", id } });
+                PostToPage(new Dictionary<string, object> { { "t", "speech-start" }, { "id", id } });
+            }
+        }
+
+        private void AudioStreamEnd(string id)
+        {
+            if (_waveOut == IntPtr.Zero || id != _waveId) return;
+            _waveEnded = true;
+            CheckWaveBuffers();
+        }
+
+        private void CheckWaveBuffers()
+        {
+            if (_waveOut == IntPtr.Zero) return;
+            int hdrSize = Marshal.SizeOf(typeof(Native.WAVEHDR));
+            for (int i = _waveBuffers.Count - 1; i >= 0; i--)
+            {
+                WaveBuffer buffer = _waveBuffers[i];
+                Native.WAVEHDR hdr = (Native.WAVEHDR)Marshal.PtrToStructure(buffer.Header, typeof(Native.WAVEHDR));
+                if ((hdr.dwFlags & Native.WHDR_DONE) == 0) continue;
+                try { Native.waveOutUnprepareHeader(_waveOut, buffer.Header, hdrSize); } catch { }
+                Marshal.FreeHGlobal(buffer.Data);
+                Marshal.FreeHGlobal(buffer.Header);
+                _waveBuffers.RemoveAt(i);
+            }
+            if (_waveEnded && _waveBuffers.Count == 0) FinishWave(true, null);
+        }
+
+        private void FinishWave(bool ok, string error)
+        {
+            IntPtr handle = _waveOut;
+            string id = _waveId;
+            if (handle == IntPtr.Zero) return;
+            _waveOut = IntPtr.Zero;
+            _waveId = null;
+            _waveEnded = false;
+            _waveStarted = false;
+            if (_waveTimer != null)
+            {
+                try { _waveTimer.Stop(); } catch { }
+                _waveTimer = null;
+            }
+            int hdrSize = Marshal.SizeOf(typeof(Native.WAVEHDR));
+            try { Native.waveOutReset(handle); } catch { }
+            foreach (WaveBuffer buffer in _waveBuffers)
+            {
+                try { Native.waveOutUnprepareHeader(handle, buffer.Header, hdrSize); } catch { }
+                Marshal.FreeHGlobal(buffer.Data);
+                Marshal.FreeHGlobal(buffer.Header);
+            }
+            _waveBuffers.Clear();
+            try { Native.waveOutClose(handle); } catch { }
+            if (string.IsNullOrEmpty(id)) return;
+            Emit("speech-end", new Dictionary<string, object> { { "id", id }, { "ok", ok }, { "error", error } });
+            PostToPage(new Dictionary<string, object> { { "t", "speech-end" }, { "id", id }, { "ok", ok }, { "error", error } });
         }
 
         private static void DeleteClipFileAsync(string file)
@@ -2048,6 +2231,15 @@ namespace DshDesktopPet
                     break;
                 case "stop-audio":
                     StopAudio();
+                    break;
+                case "audio-stream-open":
+                    AudioStreamOpen(GetString(message, "id"), GetDouble(message, "rate", 32000), GetDouble(message, "channels", 1));
+                    break;
+                case "audio-stream-chunk":
+                    AudioStreamChunk(GetString(message, "id"), GetString(message, "pcm"));
+                    break;
+                case "audio-stream-end":
+                    AudioStreamEnd(GetString(message, "id"));
                     break;
                 case "voices":
                     PostToPage(new Dictionary<string, object> { { "t", "voices" }, { "v", CollectVoices() } });

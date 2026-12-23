@@ -54,3 +54,32 @@ test('a MiniMax business error stops the stream with its message', async () => {
   }, /MiniMax: authentication failed/)
   assert.equal(Buffer.concat(parts).toString(), 'hi')
 })
+
+test('requestStream delivers an SSE body chunk by chunk from a local server', async () => {
+  const { createServer } = await import('node:http')
+  const { requestStream } = await import('../lib/minimax-stream.js')
+  const wire = [
+    { data: { audio: '6869', status: 1 }, base_resp: { status_code: 0 } },
+    { data: { audio: '6a6b', status: 2 }, base_resp: { status_code: 0 } },
+  ].map(event => `data: ${JSON.stringify(event)}\n\n`).join('')
+  const server = createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+    res.write(wire.slice(0, 20))
+    setTimeout(() => res.end(wire.slice(20)), 10)
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const port = server.address().port
+    const response = await requestStream(`http://127.0.0.1:${port}/stream`, {
+      headers: { 'content-type': 'application/json', accept: 'text/event-stream' },
+      body: '{}',
+    })
+    assert.equal(response.status, 200)
+    assert.match(String(response.headers['content-type']), /text\/event-stream/)
+    const chunks = []
+    for await (const chunk of minimaxAudio(sseJson(response.body))) chunks.push(Buffer.from(chunk))
+    assert.deepEqual(chunks.map(c => c.toString('hex')), ['6869', '6a6b'])
+  } finally {
+    await new Promise(resolve => server.close(resolve))
+  }
+})

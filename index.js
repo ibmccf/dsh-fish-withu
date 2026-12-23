@@ -15,7 +15,7 @@ import { createPetServer } from './lib/server.js'
 import { plainText, splitText, stripCues, stripMarkers } from './lib/text.js'
 import { DEEPSEEK_ASR_URL, QWEN_ASR_DEFAULT_MODEL, QWEN_ASR_URL, describeDeepseekAsrKey, manageAsrCredential, readAsrKey, resolveDeepseekAsrKey, resolveQwenAsrKey, transcriptFromChatPayload } from './lib/asr-credentials.js'
 import { manageTtsCredential, readTtsKey } from './lib/tts-credentials.js'
-import { minimaxAudio, sseJson } from './lib/minimax-stream.js'
+import { minimaxAudio, requestStream, sseJson } from './lib/minimax-stream.js'
 import { matchWakeWord } from './lib/wake-word.js'
 import { createRestartRequest } from './lib/restart.js'
 import { agentIsRunning, approvalSessionId, createApprovalTracker, createRunningTracker, createWebSelection, FOLLOW_WEB_SELECTION, hasPendingApproval, legacyVoiceDestination, registerSelectionReports, submitToWebSelection, webVoiceDestination } from './lib/voice-routing.js'
@@ -520,17 +520,19 @@ export function apply(ctx, config) {
     }
     armIdle()
     try {
-      const response = await fetch(endpoint, {
-        method: 'POST',
+      // node:https rather than global fetch: in the DSH host process the fetch response
+      // body of the SSE stream came through empty (502 "audio stream produced no audio").
+      const response = await requestStream(endpoint, {
         headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json', accept: 'text/event-stream' },
         body: JSON.stringify(body),
         signal: controller.signal,
       })
-      if (!response.ok) throw new Error(`MiniMax returned HTTP ${response.status}`)
-      const type = String(response.headers.get('content-type') || '')
+      if (response.status < 200 || response.status >= 300) throw new Error(`MiniMax returned HTTP ${response.status}`)
+      const type = String(response.headers['content-type'] || '')
       if (!/text\/event-stream/i.test(type)) {
         // A deployment that ignores `stream` may still answer with one complete JSON clip.
-        const payload = await response.json().catch(() => null)
+        let payload = null
+        try { payload = JSON.parse(await response.text()) } catch { payload = null }
         const code = payload?.base_resp?.status_code
         if (code) throw new Error(`MiniMax: ${payload.base_resp.status_msg || code}`)
         const hex = payload?.data?.audio
@@ -544,20 +546,18 @@ export function apply(ctx, config) {
       // Idle time only counts while waiting for upstream bytes, never while the page is paused
       // on backpressure (for example a prefetched next segment that has not started playing).
       const rawBody = (async function* () {
-        const reader = response.body.getReader()
         try {
-          for (;;) {
-            armIdle()
-            const { value, done } = await reader.read()
+          armIdle()
+          for await (const value of response.body) {
             clearTimeout(idle)
             idle = null
-            if (done) return
             yield value
+            armIdle()
           }
         } finally {
           clearTimeout(idle)
           idle = null
-          try { await reader.cancel() } catch { /* already closed */ }
+          try { response.body.destroy() } catch { /* already closed */ }
         }
       })()
       const events = sseJson(rawBody)
