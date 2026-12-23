@@ -2136,6 +2136,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     voiceInput = { base, at: base.length, recording: false }
     els.voiceBubbleText.classList.add('hidden')
     els.voiceInput.classList.remove('hidden')
+    els.voiceInput.readOnly = false
     els.voiceInput.value = base
     els.voiceSend.textContent = t('voiceSend')
     els.voiceSend.disabled = !base.trim()
@@ -2172,6 +2173,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     const caret = extra ? at + extra.length : Math.min(at, merged.length)
     voiceInput = { base: merged, at: caret, recording: false }
     els.voiceInput.classList.remove('hidden')
+    els.voiceInput.readOnly = false
     els.voiceInput.value = merged
     els.voiceBubbleText.classList.add('hidden')
     els.voiceSend.textContent = t('voiceSend')
