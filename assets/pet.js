@@ -84,7 +84,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       ttsModifyNote: 'MiniMax 声音效果器滑杆，0 为原声、不发送该项。',
       ttsTextNorm: '高质量归一化', ttsTextNormNote: '数字、日期等朗读更准，延迟略高；仅 HD 非流式生效。',
       ttsSubtitle: '字幕时间戳', ttsSubtitleNote: '请求词级时间戳，让气泡文字跟语音对齐；仅 HD。',
-      ttsStream: '流式生成（边合成边播）', ttsStreamNote: '文字仍一次完整提交，音频分片到达就播放；流式时不发送 HD 音色修饰、字幕对齐和高质量归一化。',
+      ttsStream: '流式生成（边合成边播）', ttsStreamNote: '文字仍一次完整提交，音频分片到达就播放；流式时不发送 HD 音色修饰、字幕对齐和高质量归一化。在桌宠窗口中由宿主进程播放时（OBS 窗口采集需要），会自动改用整段合成。',
       ttsGroupIdNote: 'MiniMax GroupId，可留空。',
       ttsEmotion: '情绪', ttsEmotionDefault: '跟随音色默认', ttsEmotionHappy: '开心', ttsEmotionSad: '悲伤', ttsEmotionAngry: '生气',
       ttsEmotionFearful: '害怕', ttsEmotionDisgusted: '厌恶', ttsEmotionSurprised: '惊讶', ttsEmotionCalm: '平静',
@@ -196,7 +196,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       ttsModifyNote: 'MiniMax voice-effect sliders; 0 is the original sound and is not sent.',
       ttsTextNorm: 'HQ text normalization', ttsTextNormNote: 'More accurate number/date reading, slightly slower; HD non-streaming only.',
       ttsSubtitle: 'Subtitle timestamps', ttsSubtitleNote: 'Requests word-level timestamps so the bubble text tracks the speech; HD only.',
-      ttsStream: 'Streamed synthesis (play while generating)', ttsStreamNote: 'The text is still one complete request; audio plays as chunks arrive. HD voice effects, subtitle alignment and HQ normalization are not sent while streaming.',
+      ttsStream: 'Streamed synthesis (play while generating)', ttsStreamNote: 'The text is still one complete request; audio plays as chunks arrive. HD voice effects, subtitle alignment and HQ normalization are not sent while streaming. When the desktop host plays audio (needed for OBS window capture), the clip is synthesized as a whole instead.',
       ttsGroupIdNote: 'Optional MiniMax GroupId.',
       ttsEmotion: 'Emotion', ttsEmotionDefault: "Voice default", ttsEmotionHappy: 'Happy', ttsEmotionSad: 'Sad', ttsEmotionAngry: 'Angry',
       ttsEmotionFearful: 'Fearful', ttsEmotionDisgusted: 'Disgusted', ttsEmotionSurprised: 'Surprised', ttsEmotionCalm: 'Calm',
@@ -2179,7 +2179,10 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     }
     if (usesHttpSpeech(tts)) {
       try {
-        if (tts.mode === 'minimax' && tts.stream === true) {
+        // In the desktop host, audio must play in PetHost.exe so OBS window capture
+        // (which records the window's own process) can hear it; the streamed path
+        // plays in the WebView2 renderer process, so fall back to the whole clip.
+        if (tts.mode === 'minimax' && tts.stream === true && !bridge) {
           const voiceKey = speechVoiceKey(tts)
           const cached = playback.signal ? await speechLookahead.take(chunk, voiceKey, playback.signal) : null
           playback.signal?.throwIfAborted()
@@ -2231,7 +2234,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
   // early (its chunks wait in the response) and a plain HTTP clip is fetched as before.
   const speechLookahead = createSpeechLookahead((chunk, signal) => {
     const current = cfg?.tts || {}
-    return current.mode === 'minimax' && current.stream === true
+    return !bridge && current.mode === 'minimax' && current.stream === true
       ? openStreamingSpeech(chunk, signal)
       : prepareHttpSpeech(chunk, signal)
   })
