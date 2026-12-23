@@ -968,7 +968,10 @@ namespace DshDesktopPet
             int style = Native.GetWindowLong(_hwnd, Native.GWL_EXSTYLE);
             if (_obsCapture) style &= ~Native.WS_EX_TOOLWINDOW;
             else style |= Native.WS_EX_TOOLWINDOW;
-            if (!_interactive) style |= Native.WS_EX_NOACTIVATE;
+            // WS_EX_NOACTIVATE on this layered window makes Windows Graphics Capture refuse
+            // it (GraphicsCaptureItem creation fails, so OBS WGC stays black). Keep the bit
+            // off while OBS capture is enabled; the input window stays no-activate anyway.
+            if (!_interactive && !_obsCapture) style |= Native.WS_EX_NOACTIVATE;
             else style &= ~Native.WS_EX_NOACTIVATE;
             if (_clickThrough || _inputActive) style |= Native.WS_EX_TRANSPARENT;
             else style &= ~Native.WS_EX_TRANSPARENT;
