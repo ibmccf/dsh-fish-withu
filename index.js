@@ -1037,6 +1037,7 @@ export function apply(ctx, config) {
     if (!text) return { text: '', submitted: false, seconds, reason: '没听清' }
     // A click or cough in silence comes back as a lone filler syllable; never send that on.
     if (isFillerOnlyTranscript(text)) return { text: '', submitted: false, seconds, reason: '没听清', code: 'filler' }
+    if (settings.manualSend === true) return { text, submitted: false, seconds, reason: '手动发送', code: 'manual' }
     if (settings.autoSubmit === false) return { text, submitted: false, seconds, reason: '自动提交已关闭' }
     const sent = await submitTranscript(text)
     return { text, submitted: sent.ok, seconds, reason: sent.reason || '', code: sent.code }

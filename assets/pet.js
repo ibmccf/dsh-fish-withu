@@ -42,7 +42,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
   const els = {
     wrap: $('pet-wrap'), sprite: $('sprite'), canvas: $('live2d'), bubble: $('bubble-card'),
     bubbleText: $('bubble-text'), bubbleMore: $('bubble-more'), menu: $('menu'), panel: $('panel'),
-    voiceBubble: $('voice-bubble'), voiceBubbleText: $('voice-bubble-text'),
+    voiceBubble: $('voice-bubble'), voiceBubbleText: $('voice-bubble-text'), voiceSend: $('voice-send'),
     thinking: $('thinking'), thinkingText: $('thinking-text'),
     history: $('history'), historyList: $('history-list'), historyTitle: $('history-title'), historyClose: $('history-close'),
   }
@@ -150,6 +150,9 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       bubbleInWindowNote: '保持开启：窗口上方多预留 30% 给说话气泡，识别气泡仍在胸口；两个气泡都在主窗口里，OBS 用 WGC 采集这个窗口即可连气泡一起录到。',
       voiceCancelOnClick: '点桌宠取消语音输入',
       voiceCancelOnClickNote: '语音输入或识别中时，点一下桌宠即取消本次输入并丢弃录音，不发送到会话。',
+      voiceManualSend: '语音识别后手动发送',
+      voiceManualSendNote: '开启后，识别完成的文字先显示在胸口气泡里，点气泡里的「发送」按钮才会发到会话。',
+      voiceSend: '发送',
       thinking: '思考中....',
       permission: '!!申请权限!!',
       thinkingText: '思考中文本',
@@ -265,6 +268,9 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       bubbleInWindowNote: 'On: the window gains a 30% strip above the model for speech bubbles, the transcript stays on her chest, and both are inside the main window — OBS Modern (WGC) Window Capture records them too.',
       voiceCancelOnClick: 'Click the pet to cancel speech input',
       voiceCancelOnClickNote: 'While recording or recognising, one click cancels this input and discards the audio — nothing is sent.',
+      voiceManualSend: 'Send recognised speech manually',
+      voiceManualSendNote: 'When on, the recognised text appears in the chest bubble with a Send button; nothing is sent to the conversation until you click it.',
+      voiceSend: 'Send',
       thinking: 'Thinking....',
       permission: '!!Permission needed!!',
       thinkingText: 'Thinking text',
@@ -2020,14 +2026,52 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
   }
 
   let voiceBubbleTimer = null
+  let pendingVoice = null
 
   /** The chest bubble: listening state and the transcript, never spoken and never queued as speech. */
   function showVoiceBubble(text, holdMs, wave) {
     clearTimeout(voiceBubbleTimer)
+    pendingVoice = null
+    els.voiceSend.classList.add('hidden')
+    if (!bubblesInWindow() && bridge) els.voiceBubble.classList.add('hidden')
     if (!text) { hostBubble('voice', '', false); return }
     hostBubble('voice', text, true, wave)
     if (holdMs > 0) voiceBubbleTimer = setTimeout(() => hostBubble('voice', '', false), holdMs)
   }
+
+  /** Show a recognized transcript waiting for the user to press Send (manualSend mode). */
+  function showPendingVoice(text) {
+    clearTimeout(voiceBubbleTimer)
+    pendingVoice = { text }
+    if (bubblesInWindow()) {
+      hostBubble('voice', text, true)
+    } else {
+      // Native bubble windows cannot carry buttons: draw this one in-page so it can.
+      publishOverlayBubble('voice', text, true)
+      els.voiceBubble.classList.add('in-window')
+      els.voiceBubbleText.textContent = text
+      els.voiceBubble.classList.remove('hidden')
+    }
+    els.voiceSend.textContent = t('voiceSend')
+    els.voiceSend.classList.remove('hidden')
+    requestAnimationFrame(() => placeInWindowBubble('voice'))
+    syncLayout()
+  }
+
+  els.voiceSend.addEventListener('click', async event => {
+    event.stopPropagation()
+    if (!pendingVoice) return
+    const text = pendingVoice.text
+    pendingVoice = null
+    els.voiceSend.classList.add('hidden')
+    try {
+      const result = await api('voice-text', { text })
+      showVoiceResult(text, result)
+    } catch (error) {
+      report('warn', `voice send: ${error && error.message || error}`)
+      showVoiceBubble(t('voiceFailed'), 3000)
+    }
+  })
 
   /** Peak level of one microphone buffer, as 0–1 for the input bubble's waveform. */
   function levelOf(buffer) {
@@ -3261,6 +3305,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
           if (generation !== talk.generation) return
           const text = String(result?.text || '').trim()
           if (!text) { showVoiceBubble(t('voiceEmpty'), 2500); return }
+          if (cfg?.voice?.manualSend === true) { showPendingVoice(text); return }
           const submitted = await api('voice-text', { text })
           if (generation !== talk.generation) return
           showVoiceResult(text, submitted)
@@ -3283,6 +3328,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       if (generation !== talk.generation) return
       if (!response.ok) throw new Error(result?.error || `HTTP ${response.status}`)
       if (!result?.text) { showVoiceBubble(t('voiceEmpty'), 2500); return }
+      if (cfg?.voice?.manualSend === true) { showPendingVoice(result.text); return }
       // The transcript belongs to the chest bubble only: not spoken, not queued as her speech.
       showVoiceResult(result.text, result)
     } catch (error) {
@@ -3525,6 +3571,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
   }
 
   async function submitSpoken(text) {
+    if (cfg?.voice?.manualSend === true) { showPendingVoice(text); return }
     const generation = wake.generation
     const controller = new AbortController()
     wake.request = controller
@@ -4623,6 +4670,9 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       push(row(t('asrKeyEnv'), textField(voice.asrApiKeyEnv, value => save({ voice: { asrApiKeyEnv: value } }), 'OPENAI_API_KEY')))
       pushAsrKeyField()
     }
+    const manualSendBox = checkbox(voice.manualSend === true, value => save({ voice: { manualSend: value } }))
+    manualSendBox.checked = voice.manualSend === true
+    push(row(t('voiceManualSend'), manualSendBox, t('voiceManualSendNote')))
     const wakeBox = checkbox(voice.wakeEnabled === true, value => save({ voice: { wakeEnabled: value } }))
     wakeBox.checked = voice.wakeEnabled === true
     push(row(t('voiceWakeEnabled'), wakeBox))

@@ -1,4 +1,4 @@
-# 鱼你一起 · dsh-fish-withu
+﻿# 鱼你一起 · dsh-fish-withu
 
 一只住在 DeepSeek Harness 窗口之外的桌面宠物：透明、置顶、可拖拽，会用气泡说话，也能听你按住说话。
 默认是内置的蓝色小鱼；准备好 Live2D 的 Cubism Core 和模型后，可以换成你自己的角色。
@@ -112,6 +112,7 @@
 | **HTTP 接口** | OpenAI 兼容的 `/v1/audio/transcriptions`（multipart：`file` + `model` + `language`），自行填写地址、模型和密钥环境变量。 |
 
 云端、千问与 HTTP 三种只用于「按住说话」；唤醒词固定走内置识别，普通模式约每 2.6 秒识别一次。
+打开「语音识别后手动发送」后，识别完成的文字先显示在胸口气泡并带一个「发送」按钮，点击才提交到会话。
 API Key 直接填在设置里时存入 DSH 凭据库，不会写进 `settings.json`。
 
 ### 声音（TTS）
