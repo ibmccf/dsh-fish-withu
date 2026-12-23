@@ -439,6 +439,13 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       const limit = Number(cfg.physics?.swayAmount ?? 0)
       sway.target = clamp(-data.x * 0.55, -limit, limit)
       sway.lastInput = performance.now()
+      // The host drag has passed the threshold: a press that is moving must not become
+      // a long-press recording (and one that already started is cancelled).
+      if (press && !press.moved) {
+        press.moved = true
+        cancelTalk()
+        if (talk.active && !talk.fromMic) void cancelListening()
+      }
     } else if (data.t === 'drag-end') {
       sway.target = 0
       releasePress()
@@ -2078,6 +2085,13 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     syncLayout()
   }
 
+  // Font-size / DPI / window-size changes re-wrap the text: grow the box again.
+  window.addEventListener('resize', () => {
+    if (!voiceInput) return
+    autoGrowVoiceInput()
+    requestAnimationFrame(() => placeVoiceBubble())
+  })
+
   /** Read-only bubble text (listening / live partial / sending). Keeps any pending transcript state. */
   function showReadOnlyVoice(text) {
     clearTimeout(voiceBubbleTimer)
@@ -2097,6 +2111,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     els.voiceInput.classList.remove('hidden')
     els.voiceInput.readOnly = true
     els.voiceInput.value = voiceInput.base
+    autoGrowVoiceInput()
     els.voiceSend.title = t('voiceSend')
     els.voiceSend.setAttribute('aria-label', t('voiceSend'))
     els.voiceSend.disabled = true
@@ -2110,6 +2125,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     els.voiceBubble.classList.remove('hidden')
     setVoiceStatus('')
     if (bridge) sendHost({ t: 'focus', v: true })
+    placeVoiceBubble()
     requestAnimationFrame(() => placeVoiceBubble())
     syncLayout()
   }
@@ -2147,6 +2163,8 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     els.voiceInput.classList.remove('hidden')
     els.voiceInput.readOnly = false
     els.voiceInput.value = base
+    // Measure synchronously: a hidden/occluded window may throttle requestAnimationFrame.
+    autoGrowVoiceInput()
     els.voiceSend.title = t('voiceSend')
     els.voiceSend.setAttribute('aria-label', t('voiceSend'))
     els.voiceSend.disabled = !base.trim()
@@ -2165,6 +2183,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     publishOverlayBubble('voice', base, true)
     setVoiceStatus('')
     if (bridge) sendHost({ t: 'focus', v: true })
+    placeVoiceBubble()
     requestAnimationFrame(() => {
       placeVoiceBubble()
       els.voiceInput.focus()
@@ -2185,6 +2204,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     els.voiceInput.classList.remove('hidden')
     els.voiceInput.readOnly = false
     els.voiceInput.value = merged
+    autoGrowVoiceInput()
     els.voiceBubbleText.classList.add('hidden')
     els.voiceSend.title = t('voiceSend')
     els.voiceSend.setAttribute('aria-label', t('voiceSend'))
@@ -2203,6 +2223,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     if (bridge) sendHost({ t: 'focus', v: true })
     els.voiceBubble.classList.remove('hidden')
     publishOverlayBubble('voice', merged, true)
+    placeVoiceBubble()
     requestAnimationFrame(() => {
       placeVoiceBubble()
       els.voiceInput.focus()
@@ -3280,7 +3301,11 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     cancelTalk()
     if (cfg?.voice?.enabled === false) return
     const wait = clamp(Number(cfg?.voice?.holdMs ?? 400), 200, 1500)
-    talk.hold = setTimeout(() => { talk.hold = null; void startListening() }, wait)
+    talk.hold = setTimeout(() => {
+      talk.hold = null
+      if (press && press.moved) return
+      void startListening()
+    }, wait)
   }
 
   function cancelTalk() {
@@ -3369,7 +3394,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
   }
 
   async function startListening() {
-    if (talk.active || talk.busy || (!press && !talk.fromMic)) return
+    if (talk.active || talk.busy || (!press && !talk.fromMic) || (press && press.moved)) return
     if (speechBlocksInput()) {
       talk.fromMic = false
       if (voiceInput) { finishVoiceInput(''); setVoiceStatus(t('micWaitForSpeech')); voiceStatusTimer = setTimeout(() => setVoiceStatus(''), 3500) }
@@ -3379,7 +3404,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     try {
       const stream = await openMicrophone({ autoGainControl: true })
       // The press may have ended while the permission dialog was up.
-      if ((!press && !talk.fromMic) || speechBlocksInput()) {
+      if ((!press && !talk.fromMic) || (press && press.moved) || speechBlocksInput()) {
         stream.getTracks().forEach(track => track.stop())
         talk.fromMic = false
         if (voiceInput && voiceInput.recording) {
@@ -3911,8 +3936,11 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
   window.addEventListener('pointermove', event => {
     if (!press) return
     if (press.touch && bridge) sendHost({ t: 'drag-move', x: event.screenX, y: event.screenY })
-    if (!talk.hold) return
-    if (Math.hypot(event.clientX - press.x, event.clientY - press.y) > DRAG_THRESHOLD) cancelTalk()
+    if (Math.hypot(event.clientX - press.x, event.clientY - press.y) <= DRAG_THRESHOLD) return
+    press.moved = true
+    cancelTalk()
+    // Only a still press is push-to-talk: once it turns into a drag, drop any recording it began.
+    if (talk.active && !talk.fromMic) void cancelListening()
   })
 
   function releasePress() {
