@@ -506,21 +506,27 @@ fieldset.collapse-body:disabled { opacity: 0.55; }
 }
 #voice-bubble::-webkit-scrollbar { width: 0; height: 0; }
 #voice-bubble-text { white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere; }
-#voice-send {
-  display: block;
-  margin: 6px auto 0;
+#voice-actions {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+#voice-actions.hidden { display: none !important; }
+#voice-send, #voice-cancel {
   padding: 3px 16px;
   border: 0;
   border-radius: 999px;
-  background: var(--accent);
-  color: #fff;
   font: inherit;
   font-size: 12px;
   line-height: 1.5;
   cursor: pointer;
 }
+#voice-send { background: var(--accent); color: #fff; }
+#voice-cancel { background: var(--surface-soft); color: var(--ink); border: 1px solid var(--line); padding: 2px 11px; }
 #voice-send:hover { filter: brightness(1.08); }
-#voice-send.hidden { display: none !important; }
+#voice-cancel:hover { background: var(--line); }
 
 /* Overlay: display only. No menus, no pointer input; the pet fills the source. */
 .overlay-view #menu,

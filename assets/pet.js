@@ -43,6 +43,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     wrap: $('pet-wrap'), sprite: $('sprite'), canvas: $('live2d'), bubble: $('bubble-card'),
     bubbleText: $('bubble-text'), bubbleMore: $('bubble-more'), menu: $('menu'), panel: $('panel'),
     voiceBubble: $('voice-bubble'), voiceBubbleText: $('voice-bubble-text'), voiceSend: $('voice-send'),
+    voiceCancel: $('voice-cancel'), voiceActions: $('voice-actions'),
     thinking: $('thinking'), thinkingText: $('thinking-text'),
     history: $('history'), historyList: $('history-list'), historyTitle: $('history-title'), historyClose: $('history-close'),
   }
@@ -153,6 +154,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       voiceManualSend: '语音识别后手动发送',
       voiceManualSendNote: '开启后，识别完成的文字先显示在胸口气泡里，点气泡里的「发送」按钮才会发到会话。',
       voiceSend: '发送',
+      voiceCancelSend: '取消发送',
       thinking: '思考中....',
       permission: '!!申请权限!!',
       thinkingText: '思考中文本',
@@ -271,6 +273,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       voiceManualSend: 'Send recognised speech manually',
       voiceManualSendNote: 'When on, the recognised text appears in the chest bubble with a Send button; nothing is sent to the conversation until you click it.',
       voiceSend: 'Send',
+      voiceCancelSend: 'Cancel sending',
       thinking: 'Thinking....',
       permission: '!!Permission needed!!',
       thinkingText: 'Thinking text',
@@ -2032,7 +2035,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
   function showVoiceBubble(text, holdMs, wave) {
     clearTimeout(voiceBubbleTimer)
     pendingVoice = null
-    els.voiceSend.classList.add('hidden')
+    els.voiceActions.classList.add('hidden')
     if (!bubblesInWindow() && bridge) els.voiceBubble.classList.add('hidden')
     if (!text) { hostBubble('voice', '', false); return }
     hostBubble('voice', text, true, wave)
@@ -2053,7 +2056,10 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       els.voiceBubble.classList.remove('hidden')
     }
     els.voiceSend.textContent = t('voiceSend')
-    els.voiceSend.classList.remove('hidden')
+    els.voiceCancel.textContent = '✕'
+    els.voiceCancel.title = t('voiceCancelSend')
+    els.voiceCancel.setAttribute('aria-label', t('voiceCancelSend'))
+    els.voiceActions.classList.remove('hidden')
     requestAnimationFrame(() => placeInWindowBubble('voice'))
     syncLayout()
   }
@@ -2063,7 +2069,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     if (!pendingVoice) return
     const text = pendingVoice.text
     pendingVoice = null
-    els.voiceSend.classList.add('hidden')
+    els.voiceActions.classList.add('hidden')
     try {
       const result = await api('voice-text', { text })
       showVoiceResult(text, result)
@@ -2071,6 +2077,13 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       report('warn', `voice send: ${error && error.message || error}`)
       showVoiceBubble(t('voiceFailed'), 3000)
     }
+  })
+
+  els.voiceCancel.addEventListener('click', event => {
+    event.stopPropagation()
+    if (!pendingVoice) return
+    // Discard the recognized transcript: nothing is sent to the conversation.
+    showVoiceBubble(t('voiceCancelled'), 1500)
   })
 
   /** Peak level of one microphone buffer, as 0–1 for the input bubble's waveform. */
