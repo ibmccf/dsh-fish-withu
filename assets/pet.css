@@ -547,7 +547,7 @@ fieldset.collapse-body:disabled { opacity: 0.55; }
   line-height: 1.5;
   cursor: pointer;
 }
-#voice-send { background: var(--accent); color: #fff; }
+#voice-send { display: inline-flex; align-items: center; justify-content: center; padding: 3px 10px; background: var(--accent); color: #fff; }
 #voice-send:disabled { opacity: .45; cursor: default; }
 #voice-mic { display: inline-flex; align-items: center; justify-content: center; padding: 3px 10px; background: var(--surface-soft); color: var(--ink); border: 1px solid var(--line); }
 #voice-mic.recording { background: #d94848; border-color: #d94848; color: #fff; }

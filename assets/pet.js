@@ -2089,7 +2089,8 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     els.voiceInput.classList.remove('hidden')
     els.voiceInput.readOnly = true
     els.voiceInput.value = voiceInput.base
-    els.voiceSend.textContent = t('voiceSend')
+    els.voiceSend.title = t('voiceSend')
+    els.voiceSend.setAttribute('aria-label', t('voiceSend'))
     els.voiceSend.disabled = true
     els.voiceMic.title = t('voiceMic')
     els.voiceMic.setAttribute('aria-label', t('voiceMic'))
@@ -2099,7 +2100,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     els.voiceCancel.setAttribute('aria-label', t('voiceCancelSend'))
     els.voiceActions.classList.remove('hidden')
     els.voiceBubble.classList.remove('hidden')
-    setVoiceStatus(t('voiceListeningHint'))
+    setVoiceStatus('')
     if (bridge) sendHost({ t: 'focus', v: true })
     requestAnimationFrame(() => placeVoiceBubble())
     syncLayout()
@@ -2138,7 +2139,8 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     els.voiceInput.classList.remove('hidden')
     els.voiceInput.readOnly = false
     els.voiceInput.value = base
-    els.voiceSend.textContent = t('voiceSend')
+    els.voiceSend.title = t('voiceSend')
+    els.voiceSend.setAttribute('aria-label', t('voiceSend'))
     els.voiceSend.disabled = !base.trim()
     els.voiceMic.title = t('voiceMic')
     els.voiceMic.setAttribute('aria-label', t('voiceMic'))
@@ -2176,7 +2178,8 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     els.voiceInput.readOnly = false
     els.voiceInput.value = merged
     els.voiceBubbleText.classList.add('hidden')
-    els.voiceSend.textContent = t('voiceSend')
+    els.voiceSend.title = t('voiceSend')
+    els.voiceSend.setAttribute('aria-label', t('voiceSend'))
     els.voiceSend.disabled = !merged.trim()
     els.voiceMic.title = t('voiceMic')
     els.voiceMic.setAttribute('aria-label', t('voiceMic'))
