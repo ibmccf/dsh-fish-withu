@@ -16,6 +16,7 @@ import { plainText, splitText, stripCues, stripMarkers } from './lib/text.js'
 import { DEEPSEEK_ASR_URL, QWEN_ASR_DEFAULT_MODEL, QWEN_ASR_URL, describeDeepseekAsrKey, manageAsrCredential, readAsrKey, resolveDeepseekAsrKey, resolveQwenAsrKey, transcriptFromChatPayload } from './lib/asr-credentials.js'
 import { manageTtsCredential, readTtsKey } from './lib/tts-credentials.js'
 import { minimaxAudio, requestStream, sseJson } from './lib/minimax-stream.js'
+import { createQwenRealtimeAsr } from './lib/asr-realtime.js'
 import { matchWakeWord } from './lib/wake-word.js'
 import { createRestartRequest } from './lib/restart.js'
 import { agentIsRunning, approvalSessionId, createApprovalTracker, createRunningTracker, createWebSelection, FOLLOW_WEB_SELECTION, hasPendingApproval, legacyVoiceDestination, registerSelectionReports, submitToWebSelection, webVoiceDestination } from './lib/voice-routing.js'
@@ -111,6 +112,8 @@ export function apply(ctx, config) {
     },
   })
   const broadcast = (event, data) => runtime.server?.broadcast(event, data)
+  // Live streaming-ASR sessions (Qwen3-ASR-Flash-Realtime), keyed by the page's stream id.
+  const asrStreams = new Map()
   const broadcastState = () => {
     const current = state()
     // A state broadcast already carries the thinking flag, so a later publish of the
@@ -279,6 +282,8 @@ export function apply(ctx, config) {
     runtime.helper = null
     runtime.ready = false
     if (helper) helperClosing = helper.stop()
+    for (const session of asrStreams.values()) { try { session.cancel() } catch { /* already closed */ } }
+    asrStreams.clear()
     broadcastState()
   }
 
@@ -1001,7 +1006,7 @@ export function apply(ctx, config) {
   async function recognise(wav, settings, signal) {
     if (signal?.aborted) throw new Error('已取消')
     if (settings.asrMode === 'deepseek') return { text: await transcribeDeepseek(wav, signal), seconds: 0 }
-    if (settings.asrMode === 'qwen') return { text: await transcribeQwen(wav, settings, signal), seconds: 0 }
+    if (settings.asrMode === 'qwen' || settings.asrMode === 'qwen-realtime') return { text: await transcribeQwen(wav, settings, signal), seconds: 0 }
     if (settings.asrMode === 'http') return { text: await transcribeHttp(wav, settings, signal), seconds: 0 }
     const speech = ctx.get('speechToText')
     if (!speech) throw new Error('语音识别没有启用：在插件面板里启用 Voice Input，或把识别方式改成 HTTP 接口')
@@ -1101,6 +1106,60 @@ export function apply(ctx, config) {
     voice: transcribeVoice,
     wake: transcribeOnly,
     'voice-text': submitText,
+    // ---- streaming speech recognition (Qwen3-ASR-Flash-Realtime) -----------
+    'asr-stream-open': async body => {
+      const id = String(body.id ?? '')
+      if (!id) throw new Error('missing stream id')
+      const previous = asrStreams.get(id)
+      if (previous) { try { previous.cancel() } catch { /* already closed */ } asrStreams.delete(id) }
+      const settings = runtime.snapshot.voice || {}
+      const resolved = await resolveQwenAsrKey(ctx.get('credentials'), settings.asrApiKeyEnv)
+      if (!resolved?.key) throw new Error('No DashScope / Qwen API key is configured for realtime ASR')
+      const session = createQwenRealtimeAsr({
+        apiKey: resolved.key,
+        language: String(settings.language || 'zh'),
+        onPartial: text => broadcast('asr-partial', { id, text }),
+        onError: error => log('warn', `realtime ASR: ${error && error.message || error}`),
+      })
+      asrStreams.set(id, session)
+      try {
+        await session.ready
+      } catch (error) {
+        asrStreams.delete(id)
+        try { session.cancel() } catch { /* already closed */ }
+        throw error
+      }
+      return { ok: true }
+    },
+    'asr-stream-chunk': body => {
+      const session = asrStreams.get(String(body.id ?? ''))
+      if (session) session.append(String(body.pcm ?? ''))
+      return { ok: true }
+    },
+    'asr-stream-end': async body => {
+      const id = String(body.id ?? '')
+      const session = asrStreams.get(id)
+      if (!session) throw new Error('realtime ASR stream not found')
+      try {
+        let timer
+        const timeout = new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('realtime ASR timed out')), 20000)
+          timer.unref?.()
+        })
+        const text = await Promise.race([session.finish(), timeout])
+        clearTimeout(timer)
+        return { text: String(text || '').trim() }
+      } finally {
+        asrStreams.delete(id)
+        try { session.cancel() } catch { /* already closed */ }
+      }
+    },
+    'asr-stream-cancel': body => {
+      const id = String(body.id ?? '')
+      const session = asrStreams.get(id)
+      if (session) { asrStreams.delete(id); try { session.cancel() } catch { /* already closed */ } }
+      return { ok: true }
+    },
     'voice-destination': previewVoiceDestination,
     sessions: () => conversations(),
     tts: httpVoice,

@@ -108,6 +108,7 @@
 | **DSH 内置（默认）** | 本机 SenseVoice-Small 模型；唤醒词固定用这一项。 |
 | **DSH 云端（DeepSeek ASR）** | 固定用 DeepSeek 官方 `https://api.deepseek.com/v1/tools/asr`，只发送录音文件，没有模型名与语种参数；密钥在识别时从 DSH 的 `DEEPSEEK_API_KEY` 引用解析，不用填写，找不到时会回落到之前保存的识别密钥。 |
 | **千问 ASR** | 固定用千问网关的 chat 接口，音频以 `input_audio` 消息（base64 数据 URI）发送；默认模型 `qwen3-asr-flash`，可在面板修改。密钥保存在 DSH 凭据库，或读取 `DASHSCOPE_API_KEY`。 |
+| **千问实时 ASR（流式）** | 用 `qwen3-asr-flash-realtime` 走 DashScope 实时 WebSocket（`wss://dashscope.aliyuncs.com/api-ws/v1/realtime`）：按住说话时按 16 kHz PCM 分片实时发送，胸口气泡显示增量文字（`text` + `stash`），松手后 commit + finish 取最终结果并提交；流式失败自动回退到整段千问识别。密钥同上（千问 key 或 `DASHSCOPE_API_KEY`）。 |
 | **HTTP 接口** | OpenAI 兼容的 `/v1/audio/transcriptions`（multipart：`file` + `model` + `language`），自行填写地址、模型和密钥环境变量。 |
 
 云端、千问与 HTTP 三种只用于「按住说话」；唤醒词固定走内置识别，普通模式约每 2.6 秒识别一次。

@@ -120,6 +120,8 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       asrDeepseekNote: '固定用 DeepSeek 官方 ASR 接口（只发送录音文件），密钥自动读取 DSH 内置的 DEEPSEEK_API_KEY 环境变量，不用填地址、模型或密钥。唤醒词仍走 DSH 内置识别（SenseVoice-Small 本机模型）。',
       asrDeepseekFound: '已找到 DEEPSEEK_API_KEY，可以直接使用。', asrDeepseekMissing: '还没有 DEEPSEEK_API_KEY：请在 DSH 的 API 设置里添加这个环境变量。',
       asrQwen: '千问 ASR（内置网关）',
+      asrQwenRealtime: '千问实时 ASR（流式）',
+      asrQwenRealtimeNote: '用 qwen3-asr-flash-realtime（DashScope 实时 WebSocket）：按住说话时边录边识别，胸口气泡实时显示文字，松手后提交。密钥用下方保存的千问 key 或 DASHSCOPE_API_KEY。',
       asrQwenNote: '固定用千问网关的 chat 接口识别（音频以消息形式发送），不用填地址；密钥存在下方凭据库（或 DSH 的 DASHSCOPE_API_KEY 环境变量）。唤醒词仍走 DSH 内置识别（SenseVoice-Small 本机模型）。',
       asrUrl: '识别接口地址 (POST)', asrModel: '模型', asrKeyEnv: 'API Key 环境变量', asrModelHint: 'whisper-1（留空则不发送）',
       asrKey: 'API Key（存 DSH 凭据库）', asrKeySave: '保存', asrKeyClear: '清除',
@@ -232,6 +234,8 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       asrDeepseekNote: "Fixed to DeepSeek's official ASR endpoint (audio file only). The key is read automatically from DSH's built-in DEEPSEEK_API_KEY environment variable — no URL, model or key to fill in. The wake word still uses DSH's own on-device service.",
       asrDeepseekFound: 'DEEPSEEK_API_KEY found — ready to use.', asrDeepseekMissing: 'DEEPSEEK_API_KEY is not configured yet: add that environment variable in DSH API settings.',
       asrQwen: 'Qwen ASR (built-in gateway)',
+      asrQwenRealtime: 'Qwen realtime ASR (streaming)',
+      asrQwenRealtimeNote: 'Uses qwen3-asr-flash-realtime over the DashScope realtime WebSocket: audio streams out while you hold to talk and the chest bubble shows live text; release to submit. Uses the saved Qwen key or DASHSCOPE_API_KEY.',
       asrQwenNote: "Fixed to the Qwen gateway's chat endpoint (audio sent as a message); no URL to fill in. The key is kept in the credential field below (or DSH's DASHSCOPE_API_KEY environment variable). The wake word still uses DSH's own service (SenseVoice-Small, on-device).",
       asrUrl: 'Endpoint (POST)', asrModel: 'Model', asrKeyEnv: 'API key env var', asrModelHint: 'whisper-1 (empty = not sent)',
       asrKey: 'API key (in the DSH credential store)', asrKeySave: 'Save', asrKeyClear: 'Clear',
@@ -471,6 +475,15 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
         const data = JSON.parse(event.data)
         if (data) applyOverlayBubble(data)
         else { hideOverlayBubble('speech'); hideOverlayBubble('voice') }
+      } catch {}
+    })
+    source.addEventListener('asr-partial', event => {
+      if (!talk.active && !talk.busy) return
+      try {
+        const data = JSON.parse(event.data)
+        if (!data || !talk.asr || data.id !== talk.asr.id) return
+        const text = String(data.text || '').trim()
+        if (text) showVoiceBubble(text)
       } catch {}
     })
     source.onerror = () => { /* EventSource reconnects on its own */ }
@@ -2978,7 +2991,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
   // `api/voice`, which answers with the transcript (and, unless disabled, sends
   // it to the conversation as the user's next message).
 
-  const talk = { hold: null, active: false, busy: false, posed: false, chunks: [], stream: null, context: null, source: null, node: null, rate: 48000, settle: 0, ring: null, metered: 0, generation: 0, request: null }
+  const talk = { hold: null, active: false, busy: false, posed: false, chunks: [], stream: null, context: null, source: null, node: null, rate: 48000, settle: 0, ring: null, metered: 0, generation: 0, request: null, asr: null }
 
   function setListening(value) {
     // The native host draws the chest bubble, so the DOM pill would be a second "listening" bubble.
@@ -3043,6 +3056,46 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     }
   }
 
+  /** Whether the current recognition mode streams audio while the user is still holding. */
+  function asrStreamingEnabled() {
+    return cfg?.voice?.asrMode === 'qwen-realtime'
+  }
+
+  /** Send whatever 16 kHz samples are buffered for this streaming session as one PCM16 chunk. */
+  function queueAsrChunk(session) {
+    if (!session.buffer.length) return
+    const all = flatten(session.buffer)
+    session.buffer = []
+    session.buffered = 0
+    if (!all.length) return
+    const pcm = new Uint8Array(all.length * 2)
+    const view = new DataView(pcm.buffer)
+    for (let i = 0; i < all.length; i++) {
+      const sample = Math.max(-1, Math.min(1, all[i]))
+      view.setInt16(i * 2, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true)
+    }
+    const b64 = bytesToBase64(pcm)
+    session.chain = session.chain
+      .then(() => api('asr-stream-chunk', { id: session.id, pcm: b64 }))
+      .catch(error => { report('warn', `asr chunk: ${error && error.message || error}`) })
+  }
+
+  /** Open a Qwen realtime ASR session for this recording; on failure the batch path stays available. */
+  async function openAsrStream() {
+    if (!asrStreamingEnabled()) return
+    const id = `asr-${Date.now().toString(36)}-${++idCounter}`
+    const session = { id, ready: false, buffer: [], buffered: 0, chain: Promise.resolve() }
+    talk.asr = session
+    try {
+      await api('asr-stream-open', { id })
+      if (talk.asr !== session || !talk.active) { api('asr-stream-cancel', { id }).catch(() => {}); return }
+      session.ready = true
+    } catch (error) {
+      if (talk.asr === session) talk.asr = null
+      report('warn', `asr stream open: ${error && error.message || error}`)
+    }
+  }
+
   async function startListening() {
     if (talk.active || talk.busy || !press) return
     if (preventsBubbleInterrupt() && talking) {
@@ -3068,6 +3121,12 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
         if (!talk.active || talking) return
         const buffer = event.inputBuffer.getChannelData(0)
         talk.chunks.push(new Float32Array(buffer))
+        if (talk.asr && talk.asr.ready) {
+          const samples16 = resample(new Float32Array(buffer), talk.rate, 16000)
+          talk.asr.buffer.push(samples16)
+          talk.asr.buffered += samples16.length
+          if (talk.asr.buffered >= 3200) queueAsrChunk(talk.asr)
+        }
         // Drive the waveform in the input bubble; ~20 reports a second is plenty for bars.
         const now = performance.now()
         if (bridge && now - talk.metered > 50) {
@@ -3083,6 +3142,8 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       talk.source = source
       talk.node = node
       talk.rate = context.sampleRate || 48000
+      talk.asr = null
+      if (asrStreamingEnabled()) void openAsrStream()
       setListening(true)
       // The chest bubble stays for the whole recording and is only replaced by the transcript.
       showVoiceBubble(t('listening'))
@@ -3174,15 +3235,44 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     try { await talk.context?.close() } catch { /* already gone */ }
     const chunks = talk.chunks
     talk.chunks = []
+    const stream = talk.asr
+    talk.asr = null
     try {
       if (generation !== talk.generation) return
       const samples = flatten(chunks)
-      if (samples.length < rate * 0.25) { showVoiceBubble(t('voiceEmpty'), 2500); return }
+      if (samples.length < rate * 0.25) {
+        if (stream) api('asr-stream-cancel', { id: stream.id }).catch(() => {})
+        showVoiceBubble(t('voiceEmpty'), 2500); return
+      }
       // Browser noise suppression lets mouse clicks through, and the recogniser turns a clip
       // of silence-plus-click into a lone "嗯": gate it here so click-only clips never upload
       // and edge clicks (press/release) are cut from clips that do contain speech.
       const gated = gateSpeechSamples(samples, rate)
-      if (!gated.speechMs) { showVoiceBubble(t('voiceEmpty'), 2500); return }
+      if (!gated.speechMs) {
+        if (stream) api('asr-stream-cancel', { id: stream.id }).catch(() => {})
+        showVoiceBubble(t('voiceEmpty'), 2500); return
+      }
+      if (stream && stream.ready) {
+        try {
+          showVoiceBubble(t('voiceSending'))
+          queueAsrChunk(stream)
+          await stream.chain
+          const result = await api('asr-stream-end', { id: stream.id })
+          if (generation !== talk.generation) return
+          const text = String(result?.text || '').trim()
+          if (!text) { showVoiceBubble(t('voiceEmpty'), 2500); return }
+          const submitted = await api('voice-text', { text })
+          if (generation !== talk.generation) return
+          showVoiceResult(text, submitted)
+          return
+        } catch (error) {
+          report('warn', `asr stream end: ${error && error.message || error}`)
+          api('asr-stream-cancel', { id: stream.id }).catch(() => {})
+          // fall through to batch recognition with the recorded clip
+        }
+      } else if (stream) {
+        api('asr-stream-cancel', { id: stream.id }).catch(() => {})
+      }
       showVoiceBubble(t('voiceSending'))
       const wav = encodeWav(resample(gated.samples, rate, 16000), 16000)
       const response = await fetch('api/voice', {
@@ -3216,6 +3306,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     if (!talk.active) return
     talk.generation += 1
     talk.active = false
+    if (talk.asr) { const id = talk.asr.id; talk.asr = null; api('asr-stream-cancel', { id }).catch(() => {}) }
     setListening(false)
     try { talk.node?.disconnect(); talk.source?.disconnect() } catch { /* already gone */ }
     try { talk.stream?.getTracks().forEach(track => track.stop()) } catch { /* already gone */ }
@@ -4467,7 +4558,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     void refreshDevices()
     // Where a transcript comes from: the Host's own speech service, or your own endpoint.
     const asrSelect = el('select', { onchange: event => save({ voice: { asrMode: event.target.value } }) })
-    for (const [value, label] of [['dsh', t('asrDsh')], ['deepseek', t('asrDeepseek')], ['qwen', t('asrQwen')], ['http', t('asrHttp')]]) {
+    for (const [value, label] of [['dsh', t('asrDsh')], ['deepseek', t('asrDeepseek')], ['qwen', t('asrQwen')], ['qwen-realtime', t('asrQwenRealtime')], ['http', t('asrHttp')]]) {
       const option = el('option', { value, text: label })
       if ((voice.asrMode || 'dsh') === value) option.selected = true
       asrSelect.appendChild(option)
@@ -4517,6 +4608,10 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       // panel settings here. The key field is the same credential record the HTTP mode uses.
       push(el('div', { class: 'note', text: t('asrQwenNote') }))
       push(row(t('asrModel'), textField(voice.qwenAsrModel, value => save({ voice: { qwenAsrModel: value } }), 'qwen3-asr-flash')))
+      pushAsrKeyField()
+    }
+    if (voice.asrMode === 'qwen-realtime') {
+      push(el('div', { class: 'note', text: t('asrQwenRealtimeNote') }))
       pushAsrKeyField()
     }
     if (voice.asrMode === 'http') {
