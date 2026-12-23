@@ -1,4 +1,4 @@
-﻿# 鱼你一起 · dsh-fish-withu
+# 鱼你一起 · dsh-fish-withu
 
 一只住在 DeepSeek Harness 窗口之外的桌面宠物：透明、置顶、可拖拽，会用气泡说话，也能听你按住说话。
 默认是内置的蓝色小鱼；准备好 Live2D 的 Cubism Core 和模型后，可以换成你自己的角色。
