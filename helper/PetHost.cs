@@ -161,6 +161,12 @@ namespace DshDesktopPet
         internal static extern int waveOutReset(IntPtr hwo);
 
         [DllImport("winmm.dll")]
+        internal static extern int waveOutPause(IntPtr hwo);
+
+        [DllImport("winmm.dll")]
+        internal static extern int waveOutRestart(IntPtr hwo);
+
+        [DllImport("winmm.dll")]
         internal static extern int waveOutClose(IntPtr hwo);
 
         [StructLayout(LayoutKind.Sequential, Pack = 1)]
@@ -466,6 +472,7 @@ namespace DshDesktopPet
         private bool _waveStarted;
         private readonly List<WaveBuffer> _waveBuffers = new List<WaveBuffer>();
         private DispatcherTimer _waveTimer;
+        private bool _audioMuted;
 
         private IntPtr _hwnd;
         private SpeechSynthesizer _synth;
@@ -1743,6 +1750,7 @@ namespace DshDesktopPet
             var prompt = new Prompt(text);
             lock (_speechIds) _speechIds[prompt] = id;
             synth.SpeakAsync(prompt);
+            if (_audioMuted) { try { synth.Pause(); } catch { } }
         }
 
         private void StopSpeech()
@@ -1762,12 +1770,6 @@ namespace DshDesktopPet
             {
                 path = Path.GetFullPath(file);
                 if (!File.Exists(path)) throw new FileNotFoundException("audio file missing", path);
-                byte[] head = new byte[44];
-                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
-                {
-                    if (stream.Read(head, 0, head.Length) < head.Length) throw new InvalidDataException("audio file too short");
-                }
-                if (Encoding.ASCII.GetString(head, 0, 4) != "RIFF" || Encoding.ASCII.GetString(head, 8, 4) != "WAVE") throw new InvalidDataException("audio file is not WAV");
             }
             catch (Exception ex)
             {
@@ -1775,8 +1777,37 @@ namespace DshDesktopPet
                 PostToPage(new Dictionary<string, object> { { "t", "speech-end" }, { "id", id }, { "ok", false }, { "error", ex.Message } });
                 return;
             }
+            // Decoded WAV PCM is queued on waveOut just like the streaming path, so pause/resume
+            // (mute while the user is dictating) works for whole clips too, and speech-start is
+            // reported as soon as the clip actually begins.
+            byte[] pcm;
+            int rate;
+            int channels;
+            if (TryReadWavPcm(path, out pcm, out rate, out channels))
+            {
+                AudioStreamOpen(id, rate, channels);
+                if (_waveOut == IntPtr.Zero) { DeleteClipFileAsync(path); return; }
+                for (int off = 0; off < pcm.Length; off += 4096)
+                {
+                    int len = Math.Min(4096, pcm.Length - off);
+                    byte[] part = new byte[len];
+                    Buffer.BlockCopy(pcm, off, part, 0, len);
+                    AudioStreamChunk(id, Convert.ToBase64String(part));
+                }
+                AudioStreamEnd(id);
+                DeleteClipFileAsync(path);
+                Emit("log", new Dictionary<string, object> { { "level", "info" }, { "m", "host clip (waveOut) id=" + id + " ms=" + (int)(pcm.Length * 1000.0 / (rate * channels * 2.0)) } });
+                return;
+            }
+            double clipDurationMs = WavDurationMs(path);
+            if (clipDurationMs <= 0)
+            {
+                Emit("log", new Dictionary<string, object> { { "level", "warn" }, { "m", "host clip rejected: unsupported audio format" } });
+                PostToPage(new Dictionary<string, object> { { "t", "speech-end" }, { "id", id }, { "ok", false }, { "error", "unsupported audio format" } });
+                return;
+            }
             var token = new object();
-            double durationMs = WavDurationMs(path);
+            double durationMs = clipDurationMs;
             if (durationMs <= 0) durationMs = 1000;
             System.Threading.Timer timer;
             lock (_audioLock)
@@ -1792,6 +1823,51 @@ namespace DshDesktopPet
             }
             Emit("speech-start", new Dictionary<string, object> { { "id", id } });
             PostToPage(new Dictionary<string, object> { { "t", "speech-start" }, { "id", id } });
+        }
+
+        /// <summary>Read 16-bit PCM from a WAV file. Returns false for other formats (SoundPlayer fallback).</summary>
+        private static bool TryReadWavPcm(string path, out byte[] pcm, out int rate, out int channels)
+        {
+            pcm = null;
+            rate = 0;
+            channels = 0;
+            try
+            {
+                byte[] all = File.ReadAllBytes(path);
+                if (all.Length < 44) return false;
+                if (Encoding.ASCII.GetString(all, 0, 4) != "RIFF" || Encoding.ASCII.GetString(all, 8, 4) != "WAVE") return false;
+                int pos = 12;
+                int bits = 0;
+                int dataOffset = -1;
+                int dataLength = 0;
+                while (pos + 8 <= all.Length)
+                {
+                    string chunk = Encoding.ASCII.GetString(all, pos, 4);
+                    int size = BitConverter.ToInt32(all, pos + 4);
+                    int body = pos + 8;
+                    if (size < 0) break;
+                    if (chunk == "fmt ")
+                    {
+                        int format = BitConverter.ToInt16(all, body);
+                        if (format != 1) return false;
+                        channels = BitConverter.ToInt16(all, body + 2);
+                        rate = BitConverter.ToInt32(all, body + 4);
+                        bits = BitConverter.ToInt16(all, body + 14);
+                    }
+                    else if (chunk == "data")
+                    {
+                        dataOffset = body;
+                        dataLength = Math.Min(size, all.Length - body);
+                        break;
+                    }
+                    pos = body + size + (size & 1);
+                }
+                if (bits != 16 || channels < 1 || channels > 2 || rate < 8000 || rate > 96000 || dataOffset < 0 || dataLength <= 0) return false;
+                pcm = new byte[dataLength & ~1];
+                Buffer.BlockCopy(all, dataOffset, pcm, 0, pcm.Length);
+                return pcm.Length > 0;
+            }
+            catch { return false; }
         }
 
         private static double WavDurationMs(string path)
@@ -1873,6 +1949,20 @@ namespace DshDesktopPet
             if (_waveOut != IntPtr.Zero) FinishWave(false, "stopped");
         }
 
+        /// <summary>Pause/resume her current playback (voice input: keep her quiet while the user talks).</summary>
+        private void SetAudioMuted(bool muted)
+        {
+            _audioMuted = muted;
+            if (_synth != null)
+            {
+                try { if (muted) _synth.Pause(); else _synth.Resume(); } catch { }
+            }
+            if (_waveOut != IntPtr.Zero)
+            {
+                try { if (muted) Native.waveOutPause(_waveOut); else Native.waveOutRestart(_waveOut); } catch { }
+            }
+        }
+
         // ---- streaming PCM playback (winmm waveOut) ---------------------------
         // The page feeds PCM16 chunks as they arrive from MiniMax; each chunk is queued
         // on waveOut so audio starts before the whole clip has been synthesized. Playback
@@ -1910,6 +2000,7 @@ namespace DshDesktopPet
             _waveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(40) };
             _waveTimer.Tick += delegate { CheckWaveBuffers(); };
             _waveTimer.Start();
+            if (_audioMuted) { try { Native.waveOutPause(handle); } catch { } }
         }
 
         private void AudioStreamChunk(string id, string base64)
@@ -2231,6 +2322,9 @@ namespace DshDesktopPet
                     break;
                 case "stop-audio":
                     StopAudio();
+                    break;
+                case "mute-audio":
+                    SetAudioMuted(GetBool(message, "v", false));
                     break;
                 case "audio-stream-open":
                     AudioStreamOpen(GetString(message, "id"), GetDouble(message, "rate", 32000), GetDouble(message, "channels", 1));

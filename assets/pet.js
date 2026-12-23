@@ -156,6 +156,8 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       voiceManualSendNote: '开启后，识别完成的文字先显示在胸口气泡里，点气泡里的「发送」按钮才会发到会话。',
       voiceAllowWhileTalking: '播报时允许语音输入',
       voiceAllowWhileTalkingNote: '开启后，她正在播报时也能按住说话或点 🎤 续录；关闭则要等她播完再说（用扬声器外放、麦克风会收到她声音时建议关闭）。',
+      voiceMuteWhileInput: '语音输入时静音播报',
+      voiceMuteWhileInputNote: '开启后，录音期间她的播报会暂停（静音），输入结束后继续；只在「播报时允许语音输入」开启时有意义。',
       voiceSend: '发送',
       voiceCancelSend: '取消发送',
       voiceMic: '继续语音输入',
@@ -279,6 +281,8 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       voiceManualSendNote: 'When on, the recognised text appears in the chest bubble with a Send button; nothing is sent to the conversation until you click it.',
       voiceAllowWhileTalking: 'Allow voice input while she is speaking',
       voiceAllowWhileTalkingNote: 'When on, you can hold to talk or use the mic button while she is speaking; when off, input waits until the speech finishes (turn off if your microphone picks up her speakers).',
+      voiceMuteWhileInput: 'Mute her speech while inputting',
+      voiceMuteWhileInputNote: 'When on, her playback pauses while the microphone is recording and resumes when the input ends; only relevant while "allow voice input while she is speaking" is on.',
       voiceSend: 'Send',
       voiceCancelSend: 'Cancel sending',
       voiceMic: 'Continue voice input',
@@ -3359,6 +3363,11 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     return cfg?.voice?.allowWhileTalking === false && talking
   }
 
+  /** Pause/resume her playback while the microphone records (voice.muteWhileInput). */
+  function setPlaybackMuted(muted) {
+    if (bridge) sendHost({ t: 'mute-audio', v: !!muted })
+  }
+
   async function startListening() {
     if (talk.active || talk.busy || (!press && !talk.fromMic)) return
     if (speechBlocksInput()) {
@@ -3422,6 +3431,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       source.connect(node)
       node.connect(context.destination)
       talk.active = true
+      if (cfg?.voice?.muteWhileInput !== false) setPlaybackMuted(true)
       talk.stream = stream
       talk.context = context
       talk.source = source
@@ -3526,6 +3536,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     talk.busy = true
     talk.active = false
     talk.fromMic = false
+    setPlaybackMuted(false)
     // A tap-to-cancel bumps the generation and aborts the controller: every await below
     // re-checks it, so a cancelled clip can neither be recognised nor shown.
     const generation = ++talk.generation
@@ -3615,6 +3626,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     if (!talk.active) return
     talk.generation += 1
     talk.active = false
+    setPlaybackMuted(false)
     if (talk.asr) { const id = talk.asr.id; talk.asr = null; api('asr-stream-cancel', { id }).catch(() => {}) }
     setListening(false)
     try { talk.node?.disconnect(); talk.source?.disconnect() } catch { /* already gone */ }
@@ -4958,6 +4970,9 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     const allowWhileTalkingBox = checkbox(voice.allowWhileTalking !== false, value => save({ voice: { allowWhileTalking: value } }))
     allowWhileTalkingBox.checked = voice.allowWhileTalking !== false
     push(row(t('voiceAllowWhileTalking'), allowWhileTalkingBox, t('voiceAllowWhileTalkingNote')))
+    const muteWhileInputBox = checkbox(voice.muteWhileInput !== false, value => save({ voice: { muteWhileInput: value } }))
+    muteWhileInputBox.checked = voice.muteWhileInput !== false
+    push(row(t('voiceMuteWhileInput'), muteWhileInputBox, t('voiceMuteWhileInputNote')))
     const wakeBox = checkbox(voice.wakeEnabled === true, value => save({ voice: { wakeEnabled: value } }))
     wakeBox.checked = voice.wakeEnabled === true
     push(row(t('voiceWakeEnabled'), wakeBox))
@@ -5042,6 +5057,8 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
   } else {
     mountSprite()
     sendHost({ t: 'contextmenu', v: false })
+    if (bridge) sendHost({ t: 'mute-audio', v: false })
+    window.addEventListener('beforeunload', () => { if (bridge) sendHost({ t: 'mute-audio', v: false }) })
     api('hello', {
       view: overlayWindow ? 'overlay' : 'pet',
       userAgent: navigator.userAgent,
