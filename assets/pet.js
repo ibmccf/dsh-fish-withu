@@ -498,8 +498,14 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
         if (!data || !talk.asr || data.id !== talk.asr.id) return
         const text = String(data.text || '').trim()
         if (!text) return
-        if (voiceInput && voiceInput.recording) showReadOnlyVoice(text)
-        else if (cfg?.voice?.manualSend !== true) showVoiceBubble(text)
+        if (voiceInput && voiceInput.recording) {
+          if (voiceInput.inline) {
+            els.voiceInput.value = insertAt(voiceInput.base, voiceInput.at, text)
+            autoGrowVoiceInput()
+            placeInWindowBubble('voice')
+            syncLayout()
+          } else showReadOnlyVoice(text)
+        } else if (cfg?.voice?.manualSend !== true) showVoiceBubble(text)
       } catch {}
     })
     source.onerror = () => { /* EventSource reconnects on its own */ }
@@ -2076,6 +2082,29 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     hostBubble('voice', text, true)
   }
 
+  /** Mic-button continuation: keep the editable box and its buttons visible while recording. */
+  function showRecordingVoiceInput() {
+    clearTimeout(voiceBubbleTimer)
+    els.voiceBubbleText.classList.add('hidden')
+    els.voiceInput.classList.remove('hidden')
+    els.voiceInput.readOnly = true
+    els.voiceInput.value = voiceInput.base
+    els.voiceSend.textContent = t('voiceSend')
+    els.voiceSend.disabled = true
+    els.voiceMic.title = t('voiceMic')
+    els.voiceMic.setAttribute('aria-label', t('voiceMic'))
+    els.voiceMic.classList.add('recording')
+    els.voiceCancel.textContent = '✕'
+    els.voiceCancel.title = t('voiceCancelSend')
+    els.voiceCancel.setAttribute('aria-label', t('voiceCancelSend'))
+    els.voiceActions.classList.remove('hidden')
+    els.voiceBubble.classList.remove('hidden')
+    setVoiceStatus(t('voiceListeningHint'))
+    if (bridge) sendHost({ t: 'focus', v: true })
+    requestAnimationFrame(() => placeVoiceBubble())
+    syncLayout()
+  }
+
   /** Leave editable-input mode and restore the plain read-only text node. */
   function closeVoiceInput() {
     if (!voiceInput) return
@@ -3349,7 +3378,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
         talk.chunks.push(new Float32Array(buffer))
         // Mic-button dictation ends on its own: after speech, 1.2 s of silence (or 8 s with no
         // speech at all, 30 s max) stops the recording; the buttons are hidden while listening.
-        if (talk.fromMic) {
+        if (talk.fromMic && !(voiceInput && voiceInput.inline)) {
           let sum = 0
           for (let i = 0; i < buffer.length; i++) sum += buffer[i] * buffer[i]
           const rms = Math.sqrt(sum / buffer.length)
@@ -3391,10 +3420,12 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       // Manual-send mode: while recording only the read-only bubble is shown; the editable box
       // with its buttons appears once recognition finishes. Keep the edited text as the base.
       if (cfg?.voice?.manualSend === true) {
+        const fromMic = talk.fromMic === true && voiceInput !== null
         const edited = voiceInput ? els.voiceInput.value : ''
         const caret = voiceInput && typeof els.voiceInput.selectionStart === 'number' ? els.voiceInput.selectionStart : edited.length
-        voiceInput = { base: edited, at: Math.min(caret, edited.length), recording: true }
-        showReadOnlyVoice(t('listening'))
+        voiceInput = { base: edited, at: Math.min(caret, edited.length), recording: true, inline: fromMic }
+        if (fromMic) showRecordingVoiceInput()
+        else showReadOnlyVoice(t('listening'))
       } else {
         // The chest bubble stays for the whole recording and is only replaced by the transcript.
         showVoiceBubble(t('listening'))
@@ -3511,9 +3542,10 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
         failVoiceInput('empty'); return
       }
       const manual = voiceInput !== null
+      const inline = manual && voiceInput.inline === true
       if (stream && stream.ready) {
         try {
-          if (manual) showReadOnlyVoice(t('voiceSending')); else showVoiceBubble(t('voiceSending'))
+          if (manual) { if (inline) setVoiceStatus(t('voiceSending')); else showReadOnlyVoice(t('voiceSending')) } else showVoiceBubble(t('voiceSending'))
           queueAsrChunk(stream)
           await stream.chain
           const result = await api('asr-stream-end', { id: stream.id })
@@ -3534,7 +3566,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       } else if (stream) {
         api('asr-stream-cancel', { id: stream.id }).catch(() => {})
       }
-      if (manual) showReadOnlyVoice(t('voiceSending')); else showVoiceBubble(t('voiceSending'))
+      if (manual) { if (inline) setVoiceStatus(t('voiceSending')); else showReadOnlyVoice(t('voiceSending')) } else showVoiceBubble(t('voiceSending'))
       const wav = encodeWav(resample(gated.samples, rate, 16000), 16000)
       const response = await fetch('api/voice', {
         method: 'POST', body: wav, credentials: 'same-origin',
