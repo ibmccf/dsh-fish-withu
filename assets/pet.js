@@ -154,6 +154,8 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       voiceCancelOnClickNote: '语音输入或识别中时，点一下桌宠即取消本次输入并丢弃录音，不发送到会话。',
       voiceManualSend: '语音识别后手动发送',
       voiceManualSendNote: '开启后，识别完成的文字先显示在胸口气泡里，点气泡里的「发送」按钮才会发到会话。',
+      voiceAllowWhileTalking: '播报时允许语音输入',
+      voiceAllowWhileTalkingNote: '开启后，她正在播报时也能按住说话或点 🎤 续录；关闭则要等她播完再说（用扬声器外放、麦克风会收到她声音时建议关闭）。',
       voiceSend: '发送',
       voiceCancelSend: '取消发送',
       voiceMic: '继续语音输入',
@@ -275,6 +277,8 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       voiceCancelOnClickNote: 'While recording or recognising, one click cancels this input and discards the audio — nothing is sent.',
       voiceManualSend: 'Send recognised speech manually',
       voiceManualSendNote: 'When on, the recognised text appears in the chest bubble with a Send button; nothing is sent to the conversation until you click it.',
+      voiceAllowWhileTalking: 'Allow voice input while she is speaking',
+      voiceAllowWhileTalkingNote: 'When on, you can hold to talk or use the mic button while she is speaking; when off, input waits until the speech finishes (turn off if your microphone picks up her speakers).',
       voiceSend: 'Send',
       voiceCancelSend: 'Cancel sending',
       voiceMic: 'Continue voice input',
@@ -3350,15 +3354,29 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     }
   }
 
+  /** Off switch for voice input while she is speaking (wait until the speech finishes). */
+  function speechBlocksInput() {
+    return cfg?.voice?.allowWhileTalking === false && talking
+  }
+
   async function startListening() {
     if (talk.active || talk.busy || (!press && !talk.fromMic)) return
+    if (speechBlocksInput()) {
+      talk.fromMic = false
+      if (voiceInput) { finishVoiceInput(''); setVoiceStatus(t('micWaitForSpeech')); voiceStatusTimer = setTimeout(() => setVoiceStatus(''), 3500) }
+      else showVoiceBubble(t('micWaitForSpeech'), 3500)
+      return
+    }
     try {
       const stream = await openMicrophone({ autoGainControl: true })
       // The press may have ended while the permission dialog was up.
-      if (!press && !talk.fromMic) {
+      if ((!press && !talk.fromMic) || speechBlocksInput()) {
         stream.getTracks().forEach(track => track.stop())
         talk.fromMic = false
-        if (voiceInput && voiceInput.recording) finishVoiceInput('')
+        if (voiceInput && voiceInput.recording) {
+          finishVoiceInput('')
+          if (speechBlocksInput()) { setVoiceStatus(t('micWaitForSpeech')); voiceStatusTimer = setTimeout(() => setVoiceStatus(''), 3500) }
+        } else if (speechBlocksInput()) showVoiceBubble(t('micWaitForSpeech'), 3500)
         return
       }
       const context = new (window.AudioContext || window.webkitAudioContext)()
@@ -3369,7 +3387,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       node.onaudioprocess = event => {
         // "Bubble prevent-interrupt" is about output queuing only: it must never stop the user
         // from speaking while she is talking. Record even while `talking` is true.
-        if (!talk.active) return
+        if (!talk.active || speechBlocksInput()) return
         const buffer = event.inputBuffer.getChannelData(0)
         talk.chunks.push(new Float32Array(buffer))
         // Mic-button dictation ends on its own: after speech, 1.2 s of silence (or 8 s with no
@@ -4937,6 +4955,9 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     const manualSendBox = checkbox(voice.manualSend === true, value => save({ voice: { manualSend: value } }))
     manualSendBox.checked = voice.manualSend === true
     push(row(t('voiceManualSend'), manualSendBox, t('voiceManualSendNote')))
+    const allowWhileTalkingBox = checkbox(voice.allowWhileTalking !== false, value => save({ voice: { allowWhileTalking: value } }))
+    allowWhileTalkingBox.checked = voice.allowWhileTalking !== false
+    push(row(t('voiceAllowWhileTalking'), allowWhileTalkingBox, t('voiceAllowWhileTalkingNote')))
     const wakeBox = checkbox(voice.wakeEnabled === true, value => save({ voice: { wakeEnabled: value } }))
     wakeBox.checked = voice.wakeEnabled === true
     push(row(t('voiceWakeEnabled'), wakeBox))
