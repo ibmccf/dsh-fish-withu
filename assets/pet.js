@@ -43,7 +43,8 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     wrap: $('pet-wrap'), sprite: $('sprite'), canvas: $('live2d'), bubble: $('bubble-card'),
     bubbleText: $('bubble-text'), bubbleMore: $('bubble-more'), menu: $('menu'), panel: $('panel'),
     voiceBubble: $('voice-bubble'), voiceBubbleText: $('voice-bubble-text'), voiceSend: $('voice-send'),
-    voiceCancel: $('voice-cancel'), voiceActions: $('voice-actions'),
+    voiceCancel: $('voice-cancel'), voiceActions: $('voice-actions'), voiceMic: $('voice-mic'),
+    voiceInput: $('voice-input'), voiceStatus: $('voice-status'),
     thinking: $('thinking'), thinkingText: $('thinking-text'),
     history: $('history'), historyList: $('history-list'), historyTitle: $('history-title'), historyClose: $('history-close'),
   }
@@ -155,6 +156,8 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       voiceManualSendNote: '开启后，识别完成的文字先显示在胸口气泡里，点气泡里的「发送」按钮才会发到会话。',
       voiceSend: '发送',
       voiceCancelSend: '取消发送',
+      voiceMic: '继续语音输入',
+      voiceListeningHint: '● 在听… 再点 🎤 结束',
       thinking: '思考中....',
       permission: '!!申请权限!!',
       thinkingText: '思考中文本',
@@ -274,6 +277,8 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       voiceManualSendNote: 'When on, the recognised text appears in the chest bubble with a Send button; nothing is sent to the conversation until you click it.',
       voiceSend: 'Send',
       voiceCancelSend: 'Cancel sending',
+      voiceMic: 'Continue voice input',
+      voiceListeningHint: '● Listening… click 🎤 to stop',
       thinking: 'Thinking....',
       permission: '!!Permission needed!!',
       thinkingText: 'Thinking text',
@@ -492,7 +497,15 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
         const data = JSON.parse(event.data)
         if (!data || !talk.asr || data.id !== talk.asr.id) return
         const text = String(data.text || '').trim()
-        if (text) showVoiceBubble(text)
+        if (!text) return
+        if (voiceInput && voiceInput.recording) {
+          els.voiceInput.value = insertAt(voiceInput.base, voiceInput.at, text)
+          autoGrowVoiceInput()
+          placeInWindowBubble('voice')
+          syncLayout()
+        } else if (cfg?.voice?.manualSend !== true) {
+          showVoiceBubble(text)
+        }
       } catch {}
     })
     source.onerror = () => { /* EventSource reconnects on its own */ }
@@ -2029,47 +2042,144 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
   }
 
   let voiceBubbleTimer = null
-  let pendingVoice = null
+  let voiceStatusTimer = null
+  // While the editable transcript box is shown: { base, at, recording }.
+  let voiceInput = null
+
+  function insertAt(text, at, extra) {
+    const pos = Math.max(0, Math.min(text.length, Number(at) || 0))
+    return text.slice(0, pos) + extra + text.slice(pos)
+  }
+
+  function setVoiceStatus(text) {
+    clearTimeout(voiceStatusTimer)
+    if (text) { els.voiceStatus.textContent = text; els.voiceStatus.classList.remove('hidden') }
+    else els.voiceStatus.classList.add('hidden')
+  }
+
+  function autoGrowVoiceInput() {
+    const node = els.voiceInput
+    node.style.height = 'auto'
+    node.style.height = `${Math.min(96, Math.max(24, node.scrollHeight))}px`
+  }
+
+  function placeVoiceBubble() {
+    autoGrowVoiceInput()
+    if (els.voiceBubble.classList.contains('hidden')) return
+    placeInWindowBubble('voice')
+    syncLayout()
+  }
+
+  /** Leave editable-input mode and restore the plain read-only text node. */
+  function closeVoiceInput() {
+    if (!voiceInput) return
+    voiceInput = null
+    els.voiceInput.classList.add('hidden')
+    els.voiceInput.readOnly = false
+    els.voiceBubbleText.classList.remove('hidden')
+    els.voiceActions.classList.add('hidden')
+    els.voiceMic.classList.remove('recording')
+    els.voiceSend.disabled = false
+    setVoiceStatus('')
+    if (bridge && !panelOpen) sendHost({ t: 'focus', v: false })
+  }
 
   /** The chest bubble: listening state and the transcript, never spoken and never queued as speech. */
   function showVoiceBubble(text, holdMs, wave) {
     clearTimeout(voiceBubbleTimer)
-    pendingVoice = null
-    els.voiceActions.classList.add('hidden')
+    closeVoiceInput()
     if (!bubblesInWindow() && bridge) els.voiceBubble.classList.add('hidden')
     if (!text) { hostBubble('voice', '', false); return }
     hostBubble('voice', text, true, wave)
     if (holdMs > 0) voiceBubbleTimer = setTimeout(() => hostBubble('voice', '', false), holdMs)
   }
 
-  /** Show a recognized transcript waiting for the user to press Send (manualSend mode). */
-  function showPendingVoice(text) {
+  /** Show the transcript in an editable box with Send / mic / cancel buttons (manualSend mode). */
+  function openVoiceInput(text, { recording = false, at = null } = {}) {
     clearTimeout(voiceBubbleTimer)
-    pendingVoice = { text }
-    if (bubblesInWindow()) {
-      hostBubble('voice', text, true)
-    } else {
-      // Native bubble windows cannot carry buttons: draw this one in-page so it can.
-      publishOverlayBubble('voice', text, true)
-      els.voiceBubble.classList.add('in-window')
-      els.voiceBubbleText.textContent = text
-      els.voiceBubble.classList.remove('hidden')
-    }
+    const base = String(text ?? '')
+    voiceInput = { base, at: at === null ? base.length : at, recording: !!recording }
+    els.voiceBubbleText.classList.add('hidden')
+    els.voiceInput.classList.remove('hidden')
+    els.voiceInput.readOnly = !!recording
+    els.voiceInput.value = base
     els.voiceSend.textContent = t('voiceSend')
+    els.voiceSend.disabled = !!recording || !base.trim()
+    els.voiceMic.title = t('voiceMic')
+    els.voiceMic.setAttribute('aria-label', t('voiceMic'))
+    els.voiceMic.classList.toggle('recording', !!recording)
     els.voiceCancel.textContent = '✕'
     els.voiceCancel.title = t('voiceCancelSend')
     els.voiceCancel.setAttribute('aria-label', t('voiceCancelSend'))
     els.voiceActions.classList.remove('hidden')
-    requestAnimationFrame(() => placeInWindowBubble('voice'))
+    // Native bubble windows cannot carry buttons: draw this one in-page so it can.
+    if (!bubblesInWindow() && bridge) sendHost({ t: 'bubble', kind: 'voice', text: '', visible: false })
+    els.voiceBubble.classList.add('in-window')
+    els.voiceBubble.classList.remove('hidden')
+    els.voiceBubbleText.textContent = base
+    publishOverlayBubble('voice', base, true)
+    setVoiceStatus(recording ? t('voiceListeningHint') : '')
+    if (bridge) sendHost({ t: 'focus', v: true })
+    requestAnimationFrame(() => {
+      placeVoiceBubble()
+      if (!recording) {
+        els.voiceInput.focus()
+        try { els.voiceInput.setSelectionRange(els.voiceInput.value.length, els.voiceInput.value.length) } catch {}
+      }
+    })
     syncLayout()
+  }
+
+  /** Finish a recording into the editable box: insert the new text at the saved caret. */
+  function finishVoiceInput(newText) {
+    if (!voiceInput) return
+    const base = voiceInput.base
+    const at = voiceInput.at
+    const extra = String(newText || '').trim()
+    const merged = extra ? insertAt(base, at, extra) : base
+    const caret = extra ? at + extra.length : Math.min(at, merged.length)
+    voiceInput = { base: merged, at: caret, recording: false }
+    els.voiceInput.readOnly = false
+    els.voiceInput.value = merged
+    els.voiceInput.classList.remove('hidden')
+    els.voiceBubbleText.classList.add('hidden')
+    els.voiceSend.disabled = !merged.trim()
+    els.voiceMic.classList.remove('recording')
+    els.voiceActions.classList.remove('hidden')
+    setVoiceStatus('')
+    els.voiceBubble.classList.remove('hidden')
+    publishOverlayBubble('voice', merged, true)
+    requestAnimationFrame(() => {
+      placeVoiceBubble()
+      els.voiceInput.focus()
+      try { els.voiceInput.setSelectionRange(caret, caret) } catch {}
+    })
+    syncLayout()
+  }
+
+  /** Restore the box (or fall back to a plain message) when recognition produced nothing / failed. */
+  function failVoiceInput(kind) {
+    const message = kind === 'failed' ? t('voiceFailed') : t('voiceEmpty')
+    if (voiceInput) {
+      if (voiceInput.base.trim()) {
+        finishVoiceInput('')
+        setVoiceStatus(message)
+        voiceStatusTimer = setTimeout(() => setVoiceStatus(''), 3000)
+      } else {
+        closeVoiceInput()
+        showVoiceBubble(message, kind === 'failed' ? 3000 : 2500)
+      }
+    } else {
+      showVoiceBubble(message, kind === 'failed' ? 3000 : 2500)
+    }
   }
 
   els.voiceSend.addEventListener('click', async event => {
     event.stopPropagation()
-    if (!pendingVoice) return
-    const text = pendingVoice.text
-    pendingVoice = null
-    els.voiceActions.classList.add('hidden')
+    if (!voiceInput || voiceInput.recording) return
+    const text = els.voiceInput.value.trim()
+    if (!text) return
+    closeVoiceInput()
     try {
       const result = await api('voice-text', { text })
       showVoiceResult(text, result)
@@ -2081,9 +2191,45 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
 
   els.voiceCancel.addEventListener('click', event => {
     event.stopPropagation()
-    if (!pendingVoice) return
+    if (!voiceInput) return
+    const wasRecording = voiceInput.recording
+    if (wasRecording && talk.active) { void cancelListening(); return }
     // Discard the recognized transcript: nothing is sent to the conversation.
+    closeVoiceInput()
     showVoiceBubble(t('voiceCancelled'), 1500)
+  })
+
+  els.voiceMic.addEventListener('click', event => {
+    event.stopPropagation()
+    if (!voiceInput) return
+    if (voiceInput.recording) {
+      if (talk.active) void stopListening()
+      else finishVoiceInput('')
+      return
+    }
+    if (talk.active || talk.busy) return
+    const base = els.voiceInput.value
+    const caret = typeof els.voiceInput.selectionStart === 'number' ? els.voiceInput.selectionStart : base.length
+    voiceInput.base = base
+    voiceInput.at = Math.min(caret, base.length)
+    voiceInput.recording = true
+    talk.fromMic = true
+    void startListening()
+  })
+
+  els.voiceInput.addEventListener('input', () => {
+    if (!voiceInput) return
+    els.voiceSend.disabled = voiceInput.recording || !els.voiceInput.value.trim()
+    autoGrowVoiceInput()
+    if (els.voiceBubble.classList.contains('hidden')) return
+    placeInWindowBubble('voice')
+    syncLayout()
+  })
+
+  els.voiceInput.addEventListener('keydown', event => {
+    if (event.isComposing || event.keyCode === 229) return
+    if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); els.voiceSend.click() }
+    else if (event.key === 'Escape') { event.preventDefault(); els.voiceCancel.click() }
   })
 
   /** Peak level of one microphone buffer, as 0–1 for the input bubble's waveform. */
@@ -3048,7 +3194,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
   // `api/voice`, which answers with the transcript (and, unless disabled, sends
   // it to the conversation as the user's next message).
 
-  const talk = { hold: null, active: false, busy: false, posed: false, chunks: [], stream: null, context: null, source: null, node: null, rate: 48000, settle: 0, ring: null, metered: 0, generation: 0, request: null, asr: null }
+  const talk = { hold: null, active: false, busy: false, posed: false, chunks: [], stream: null, context: null, source: null, node: null, rate: 48000, settle: 0, ring: null, metered: 0, generation: 0, request: null, asr: null, fromMic: false }
 
   function setListening(value) {
     // The native host draws the chest bubble, so the DOM pill would be a second "listening" bubble.
@@ -3154,17 +3300,23 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
   }
 
   async function startListening() {
-    if (talk.active || talk.busy || !press) return
+    if (talk.active || talk.busy || (!press && !talk.fromMic)) return
     if (preventsBubbleInterrupt() && talking) {
-      showVoiceBubble(t('micWaitForSpeech'), 3500)
+      talk.fromMic = false
+      if (voiceInput) { finishVoiceInput(''); setVoiceStatus(t('micWaitForSpeech')); voiceStatusTimer = setTimeout(() => setVoiceStatus(''), 3500) }
+      else showVoiceBubble(t('micWaitForSpeech'), 3500)
       return
     }
     try {
       const stream = await openMicrophone({ autoGainControl: true })
       // The press may have ended while the permission dialog was up.
-      if (!press || (preventsBubbleInterrupt() && talking)) {
+      if ((!press && !talk.fromMic) || (preventsBubbleInterrupt() && talking)) {
         stream.getTracks().forEach(track => track.stop())
-        if (press) showVoiceBubble(t('micWaitForSpeech'), 3500)
+        talk.fromMic = false
+        if (voiceInput && voiceInput.recording) {
+          finishVoiceInput('')
+          if (press) { setVoiceStatus(t('micWaitForSpeech')); voiceStatusTimer = setTimeout(() => setVoiceStatus(''), 3500) }
+        } else if (press) showVoiceBubble(t('micWaitForSpeech'), 3500)
         return
       }
       const context = new (window.AudioContext || window.webkitAudioContext)()
@@ -3202,12 +3354,23 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       talk.asr = null
       if (asrStreamingEnabled()) void openAsrStream()
       setListening(true)
-      // The chest bubble stays for the whole recording and is only replaced by the transcript.
-      showVoiceBubble(t('listening'))
+      talk.fromMic = false
+      // Manual-send mode: the editable box is shown during the whole recording (live preview).
+      if (cfg?.voice?.manualSend === true) {
+        openVoiceInput(voiceInput ? voiceInput.base : '', { recording: true, at: voiceInput ? voiceInput.at : null })
+      } else {
+        // The chest bubble stays for the whole recording and is only replaced by the transcript.
+        showVoiceBubble(t('listening'))
+      }
       playCue()
     } catch (error) {
       report('warn', `microphone: ${error && error.message || error}`)
-      showVoiceBubble(t('voiceNoMic'), 3000)
+      talk.fromMic = false
+      if (voiceInput && voiceInput.recording) {
+        finishVoiceInput('')
+        setVoiceStatus(t('voiceNoMic'))
+        voiceStatusTimer = setTimeout(() => setVoiceStatus(''), 3000)
+      } else showVoiceBubble(t('voiceNoMic'), 3000)
     }
   }
 
@@ -3280,6 +3443,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     // drop in the gap between closing the microphone and starting the request.
     talk.busy = true
     talk.active = false
+    talk.fromMic = false
     // A tap-to-cancel bumps the generation and aborts the controller: every await below
     // re-checks it, so a cancelled clip can neither be recognised nor shown.
     const generation = ++talk.generation
@@ -3299,7 +3463,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       const samples = flatten(chunks)
       if (samples.length < rate * 0.25) {
         if (stream) api('asr-stream-cancel', { id: stream.id }).catch(() => {})
-        showVoiceBubble(t('voiceEmpty'), 2500); return
+        failVoiceInput('empty'); return
       }
       // Browser noise suppression lets mouse clicks through, and the recogniser turns a clip
       // of silence-plus-click into a lone "嗯": gate it here so click-only clips never upload
@@ -3307,18 +3471,20 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       const gated = gateSpeechSamples(samples, rate)
       if (!gated.speechMs) {
         if (stream) api('asr-stream-cancel', { id: stream.id }).catch(() => {})
-        showVoiceBubble(t('voiceEmpty'), 2500); return
+        failVoiceInput('empty'); return
       }
+      const manual = voiceInput !== null
       if (stream && stream.ready) {
         try {
-          showVoiceBubble(t('voiceSending'))
+          if (manual) setVoiceStatus(t('voiceSending')); else showVoiceBubble(t('voiceSending'))
           queueAsrChunk(stream)
           await stream.chain
           const result = await api('asr-stream-end', { id: stream.id })
           if (generation !== talk.generation) return
           const text = String(result?.text || '').trim()
-          if (!text) { showVoiceBubble(t('voiceEmpty'), 2500); return }
-          if (cfg?.voice?.manualSend === true) { showPendingVoice(text); return }
+          if (!text) { failVoiceInput('empty'); return }
+          if (manual) { finishVoiceInput(text); return }
+          if (cfg?.voice?.manualSend === true) { openVoiceInput(text); return }
           const submitted = await api('voice-text', { text })
           if (generation !== talk.generation) return
           showVoiceResult(text, submitted)
@@ -3331,7 +3497,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       } else if (stream) {
         api('asr-stream-cancel', { id: stream.id }).catch(() => {})
       }
-      showVoiceBubble(t('voiceSending'))
+      if (manual) setVoiceStatus(t('voiceSending')); else showVoiceBubble(t('voiceSending'))
       const wav = encodeWav(resample(gated.samples, rate, 16000), 16000)
       const response = await fetch('api/voice', {
         method: 'POST', body: wav, credentials: 'same-origin',
@@ -3340,14 +3506,15 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       const result = await response.json().catch(() => null)
       if (generation !== talk.generation) return
       if (!response.ok) throw new Error(result?.error || `HTTP ${response.status}`)
-      if (!result?.text) { showVoiceBubble(t('voiceEmpty'), 2500); return }
-      if (cfg?.voice?.manualSend === true) { showPendingVoice(result.text); return }
+      if (!result?.text) { failVoiceInput('empty'); return }
+      if (manual) { finishVoiceInput(result.text); return }
+      if (cfg?.voice?.manualSend === true) { openVoiceInput(result.text); return }
       // The transcript belongs to the chest bubble only: not spoken, not queued as her speech.
       showVoiceResult(result.text, result)
     } catch (error) {
       if (generation !== talk.generation) return
       report('warn', `voice: ${error && error.message || error}`)
-      showVoiceBubble(t('voiceFailed'), 3000)
+      failVoiceInput('failed')
     } finally {
       if (talk.request === controller) talk.request = null
       if (generation === talk.generation) {
@@ -3372,8 +3539,18 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     try { await talk.context?.close() } catch { /* already gone */ }
     talk.chunks = []
     talk.busy = false
+    talk.fromMic = false
     releaseListeningPose()
-    showVoiceBubble(t('voiceCancelled'), 1800)
+    if (voiceInput) {
+      if (voiceInput.base.trim()) {
+        finishVoiceInput('')
+        setVoiceStatus(t('voiceCancelled'))
+        voiceStatusTimer = setTimeout(() => setVoiceStatus(''), 1800)
+      } else {
+        closeVoiceInput()
+        showVoiceBubble(t('voiceCancelled'), 1800)
+      }
+    } else showVoiceBubble(t('voiceCancelled'), 1800)
   }
 
   // ---- experimental wake word --------------------------------------------
@@ -3584,7 +3761,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
   }
 
   async function submitSpoken(text) {
-    if (cfg?.voice?.manualSend === true) { showPendingVoice(text); return }
+    if (cfg?.voice?.manualSend === true) { openVoiceInput(text); return }
     const generation = wake.generation
     const controller = new AbortController()
     wake.request = controller
@@ -3670,7 +3847,16 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       talk.request = null
       talk.busy = false
       releaseListeningPose()
-      showVoiceBubble(t('voiceCancelled'), 1800)
+      if (voiceInput) {
+        if (voiceInput.base.trim()) {
+          finishVoiceInput('')
+          setVoiceStatus(t('voiceCancelled'))
+          voiceStatusTimer = setTimeout(() => setVoiceStatus(''), 1800)
+        } else {
+          closeVoiceInput()
+          showVoiceBubble(t('voiceCancelled'), 1800)
+        }
+      } else showVoiceBubble(t('voiceCancelled'), 1800)
       return true
     }
     cancelWakeTurn()
