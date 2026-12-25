@@ -11,8 +11,10 @@ import { fileURLToPath } from 'node:url'
 import { Config, mergeConfig, readConfig } from './lib/config.js'
 import { ensureHelper, resolveDataDir, runUnzip, startHelper } from './lib/helper.js'
 import { Live2d } from './lib/live2d.js'
+import { STANDARD_ACTIONS, pickMessageAction } from './assets/pet-actions.js'
 import { createPetServer } from './lib/server.js'
 import { plainText, splitText, stripCues, stripMarkers } from './lib/text.js'
+import { createSayHistory } from './lib/say-history.js'
 import { DEEPSEEK_ASR_URL, QWEN_ASR_DEFAULT_MODEL, QWEN_ASR_URL, describeDeepseekAsrKey, manageAsrCredential, readAsrKey, resolveDeepseekAsrKey, resolveQwenAsrKey, transcriptFromChatPayload } from './lib/asr-credentials.js'
 import { manageTtsCredential, readTtsKey } from './lib/tts-credentials.js'
 import { minimaxAudio, requestStream, sseJson } from './lib/minimax-stream.js'
@@ -70,7 +72,10 @@ export function apply(ctx, config) {
   // The bubbles the desktop page is currently showing (one per kind); the OBS overlay page
   // replays them. null means that bubble is hidden (or has not been reported yet).
   let lastOverlayBubbles = { speech: null, voice: null }
-  const live2d = new Live2d(dataDir, { unzip: (source, destination) => runUnzip(runtime.executable, source, destination) })
+  const live2d = new Live2d(dataDir, {
+    unzip: (source, destination) => runUnzip(runtime.executable, source, destination),
+    builtinProfilesDir: path.join(assetsDir, 'profiles'),
+  })
 
   const recentLogs = []
   const log = (level, message) => {
@@ -294,6 +299,11 @@ export function apply(ctx, config) {
 
   // ---- say ----------------------------------------------------------------
 
+  // Both the game-companion service and the pet_say tool reach this same say().
+  // Remember what was just spoken (with its caller) so the two paths cannot read
+  // one reply twice. Same-origin repeats stay allowed (the player may say "again").
+  const sayHistory = createSayHistory({ windowMs: 30_000 })
+
   /**
    * Show text in the pet's bubble. Long text is split into bubbles that are
    * displayed one after another.
@@ -301,6 +311,11 @@ export function apply(ctx, config) {
   const say = async (text, options = {}) => {
     const clean = plainText(text)
     if (!clean) return { id: 0, chunks: 0, dropped: 0, shown: false }
+    const origin = String(options.origin || '')
+    const now = Date.now()
+    if (sayHistory.duplicate(clean, origin, now)) {
+      return { id: 0, chunks: 0, dropped: 0, shown: false, duplicate: true }
+    }
     await start()
     if (runtime.error) throw new Error(runtime.error)
     await waitForPage()
@@ -308,6 +323,11 @@ export function apply(ctx, config) {
     const kept = pieces.slice(0, runtime.snapshot.queueMax)
     const id = ++runtime.says
     const emotion = String(options.emotion ?? '').trim()
+    const action = pickMessageAction({
+      action: options.action,
+      emotion,
+      autoActionFromEmotion: runtime.snapshot.live2d?.autoActionFromEmotion === true,
+    })
     // `text` is what the bubble prints, including the body cues the page turns into gestures;
     // `speech` is what the voice reads: sound markers stay, cues and other markers are gone.
     const chunks = []
@@ -323,7 +343,14 @@ export function apply(ctx, config) {
     // The bubble history lists messages, not bubble segments, so it gets the line before
     // splitText cut it up: markers that only the voice uses are dropped, body cues kept for
     // the page to strip. `text` is that whole line.
-    broadcast('say', { id, interrupt: options.interrupt === true, chunks, text: stripMarkers(clean) })
+    if (chunks.length > 0) sayHistory.remember(clean, origin, now)
+    broadcast('say', {
+      id,
+      interrupt: options.interrupt === true,
+      chunks,
+      text: stripMarkers(clean),
+      ...(action ? { action } : {}),
+    })
     return { id, chunks: chunks.length, dropped: pieces.length - kept.length, shown: chunks.length > 0 }
   }
 
@@ -1089,7 +1116,7 @@ export function apply(ctx, config) {
       return { ok: true }
     },
     'overlay-url': () => ({ url: runtime.server ? `${runtime.server.url}?view=overlay&token=${token}` : '' }),
-    say: body => say(body.text, { interrupt: body.interrupt === true }),
+    say: body => say(body.text, { interrupt: body.interrupt === true, emotion: body.emotion, action: body.action }),
     clear: () => { clear(); return { ok: true } },
     click: () => ({ ok: true }),
     moved: body => { rememberPosition(Number(body.x), Number(body.y)); return { ok: true } },
@@ -1177,6 +1204,7 @@ export function apply(ctx, config) {
   }
   handlers.live2d.coreFile = () => live2d.coreFile()
   handlers.live2d.modelDir = () => live2d.modelDir()
+  handlers.live2d.profile = () => live2d.profileSpec()
 
   // ---- in-process API for other DSH plugins -------------------------------
   //
@@ -1195,6 +1223,8 @@ export function apply(ctx, config) {
     say: (text, options = {}) => say(text, {
       interrupt: options.interrupt === true,
       ...(options.emotion ? { emotion: String(options.emotion) } : {}),
+      ...(options.action ? { action: String(options.action) } : {}),
+      origin: 'game-companion',
     }),
     /** Empty the bubble queue. */
     clear,
@@ -1235,6 +1265,11 @@ export function apply(ctx, config) {
           enum: ['happy', 'sad', 'angry', 'fearful', 'disgusted', 'surprised', 'calm'],
           description: 'Voice tone for this line (MiniMax speech only); omit to use the configured tone.',
         },
+        action: {
+          type: 'string',
+          enum: [...STANDARD_ACTIONS],
+          description: 'Live2D body/expression action for the whole message, independent from voice tone. Omit for no message-level action.',
+        },
       },
       required: ['text'],
     },
@@ -1257,7 +1292,7 @@ export function apply(ctx, config) {
     async execute(args) {
       const text = typeof args?.text === 'string' ? args.text.trim() : ''
       if (!text) throw new Error('pet_say requires non-empty text')
-      const result = await say(text, { interrupt: args?.interrupt === true, emotion: args?.emotion })
+      const result = await say(text, { interrupt: args?.interrupt === true, emotion: args?.emotion, action: args?.action, origin: 'pet_say' })
       return { shown: result.shown, chunks: result.chunks, dropped: result.dropped }
     },
   }

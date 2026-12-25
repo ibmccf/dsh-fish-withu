@@ -1,0 +1,150 @@
+{
+  "version": 1,
+  "id": "dafeiyu",
+  "name": "大肥鱼",
+  "match": {
+    "modelNames": ["大肥鱼"]
+  },
+  "motions": {
+    "dir": "Animation",
+    "idle": ["idle.motion3.json"],
+    "tap": {
+      "reactions": [
+        {
+          "id": "wave",
+          "opening": "默认手切举手.motion3.json",
+          "closing": "举手切默认手.motion3.json",
+          "hold": 0.65,
+          "accents": [
+            { "param": "key7", "value": 0.8, "start": 0.15 },
+            { "param": "AngleZ", "value": 0, "start": 0.08, "peakRatio": 0.9 }
+          ]
+        },
+        {
+          "id": "grass",
+          "opening": "狗尾草切换出来.motion3.json",
+          "closing": "狗尾草切回默认手.motion3.json",
+          "hold": 0.65,
+          "accents": [
+            { "param": "key4", "value": 0.85, "start": 0.15 },
+            { "param": "AngleZ", "value": -6, "start": 0.08, "peakRatio": 0.9 }
+          ]
+        },
+        {
+          "id": "point",
+          "opening": "竖手指切出来动画.motion3.json",
+          "closing": "竖手指切回默认.motion3.json",
+          "hold": 0.65,
+          "accents": [
+            { "param": "key5", "value": 0.9, "start": 0.15 },
+            { "param": "AngleZ", "value": 4, "start": 0.08, "peakRatio": 0.9 }
+          ]
+        }
+      ]
+    }
+  },
+  "actions": {
+    "neutral": { "params": {} },
+    "happy": { "params": { "ParamMouthForm": 1 } },
+    "sad": { "params": { "key2": 1, "ParamMouthForm": -1 } },
+    "angry": { "params": { "key1": 1 } },
+    "surprised": { "params": { "key3": 1, "ParamMouthOpenY": 0.8 } },
+    "fearful": { "params": { "key13": 1 } },
+    "disgusted": { "params": { "key6": 1, "key13": 1 } },
+    "shy": { "params": { "key7": 1, "key5": 1, "key3": 0, "key4": 0, "key6": 0 } },
+    "idea": {
+      "slot": "hand",
+      "clips": ["竖手指切出来动画", "竖手指切回默认"],
+      "params": { "key9": 1, "ParamMouthForm": 1 },
+      "hold": 3.2
+    },
+    "proud": { "params": { "key6": 1, "key9": 1, "key3": 0, "key4": 0, "key5": 0 } },
+    "grievance": { "params": { "key2": 1, "key5": 1, "key3": 0, "key4": 0, "key6": 0 } },
+    "thinking": { "params": { "key8": 1 } },
+    "love": { "params": { "key4": 1, "key7": 1, "key3": 0, "key5": 0, "key6": 0 } },
+    "greet": {
+      "slot": "hand",
+      "clips": ["默认手切举手", "举手切默认手"],
+      "params": { "key7": 0.8 },
+      "hold": 3.2
+    },
+    "sleepy": { "params": { "ParamEyeLOpen": 0.35, "ParamEyeROpen": 0.35 } }
+  },
+  "poses": {
+    "listening": {
+      "params": { "key3": 0, "key5": 0, "key6": 1, "key8": 1 },
+      "leanParam": "LeanInput",
+      "leanSign": -1
+    }
+  },
+  "toggles": [
+    {
+      "id": "chestClothes",
+      "label": "胸衣",
+      "labelEn": "Chest clothing",
+      "note": "开启后每个动作都保持胸口衣服穿着。",
+      "noteEn": "Keep her chest clothing on in every pose.",
+      "type": "boolean",
+      "default": true,
+      "on": { "Clothes3": 1 }
+    },
+    {
+      "id": "steelBasin",
+      "label": "钢盆",
+      "labelEn": "Steel basin",
+      "note": "开启后一直戴着大钢盆。",
+      "noteEn": "Keep the big steel basin on.",
+      "type": "boolean",
+      "default": false,
+      "on": { "key10": 1 },
+      "off": { "key10": 0 }
+    },
+    {
+      "id": "longSkirt",
+      "label": "长裙",
+      "labelEn": "Long skirt",
+      "note": "开启后切换为长裙，关闭恢复默认裙子。",
+      "noteEn": "Switch to the long skirt; off restores the default skirt.",
+      "type": "boolean",
+      "default": true,
+      "on": { "Clothes1": -1 },
+      "off": { "Clothes1": 0 }
+    },
+    {
+      "id": "bodyType",
+      "label": "体型",
+      "labelEn": "Body type",
+      "type": "enum",
+      "default": "type2",
+      "options": [
+        { "value": "default", "label": "默认体型", "labelEn": "Default", "params": { "Clothes2": 0 } },
+        { "value": "type1", "label": "体型1", "labelEn": "Type 1", "params": { "Clothes2": 0.4 } },
+        { "value": "type2", "label": "体型2", "labelEn": "Type 2", "params": { "Clothes2": 1 } }
+      ]
+    }
+  ],
+  "physics": {
+    "dragRoll": "AngleZ",
+    "dragLean": "PositionX",
+    "idleSway": [
+      { "id": "PositionZ", "period": 13.7, "amplitude": 0.28, "phase": 1.1 },
+      { "id": "PositionY", "period": 7.9, "amplitude": 0.5, "phase": 2.3 }
+    ],
+    "gaze": {
+      "headX": "ParamAngleX",
+      "headY": "ParamAngleY",
+      "eyeX": "ParamEyeBallX",
+      "eyeY": "ParamEyeBallY"
+    },
+    "mouth": "ParamMouthOpenY",
+    "breath": "ParamBreath"
+  },
+  "layout": {
+    "scale": 1,
+    "offsetY": 0
+  },
+  "reset": {
+    "restorePartOpacities": true
+  },
+  "builtinFallback": true
+}

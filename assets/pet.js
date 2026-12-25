@@ -20,6 +20,7 @@ import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
 import { gateSpeechSamples } from './voice-gate.js'
 import { formatHistoryTime, messageHistoryText, pushBubbleHistory } from './bubble-history.js'
 import { LIVE2D_CANVAS, applyTextureFiltering, bufferResolution, dynamicResolutionEnabled, fullBufferSize, normalizeDpr, resolveBufferStep, steppedBufferSize } from './live2d-resolution.js'
+import { DEFAULT_PHYSICS, normalizeActionId, resolveActionSpec, resolveToggleValue } from './pet-actions.js'
 import { overlayPetBox } from './overlay-layout.js'
 import { copyTextToClipboard } from './clipboard.js'
 import { uploadHostAudio, wavFromSamples } from './host-speech.js'
@@ -99,7 +100,10 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       live2dScale: '模型缩放', live2dOffsetY: '垂直偏移',
       touchMask: '触控区域裁切', touchMaskNote: '只在桌宠轮廓内拦截触控。',
       dynamicResolution: '动态分辨率', dynamicResolutionNote: '按显示大小调整画布缓冲：缩小时降低渲染分辨率、放大时恢复清晰。',
-      outfitSwitches: '服装开关',
+      autoActionFromEmotion: '按语气自动联动表情', autoActionFromEmotionNote: '关闭时语气（emotion）与动作（action）完全分开；开启后只传 emotion 未传 action 时也会触发同名动作。',
+      live2dProfile: '动作配置', live2dProfileGeneric: '通用兜底（{n} 个内置动作）', live2dProfileLoaded: '{name}（{n} 个标准动作）',
+      live2dProfilePath: '配置文件路径（可选）', live2dProfilePathNote: '留空自动查找模型旁 *.pet.json / pet-profile.json 或内置配置。',
+      outfitSwitches: '模型开关',
       chestClothes: '胸衣', chestClothesNote: '开启后每个动作都保持胸口衣服穿着。',
       steelBasin: '钢盆', steelBasinNote: '开启后一直戴着大钢盆。',
       longSkirt: '长裙', longSkirtNote: '开启后切换为长裙，关闭恢复默认裙子。',
@@ -223,7 +227,10 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       live2dScale: 'Model scale', live2dOffsetY: 'Vertical offset',
       touchMask: 'Clip to her silhouette', touchMaskNote: 'Only the visible pet silhouette intercepts pointer input.',
       dynamicResolution: 'Dynamic resolution', dynamicResolutionNote: 'Match the drawing buffer to the displayed size: lower resolution when shrunk, full sharpness when grown back.',
-      outfitSwitches: 'Outfit switches',
+      autoActionFromEmotion: 'Link action from tone', autoActionFromEmotionNote: 'When off, voice tone (`emotion`) and Live2D `action` stay separate; when on, omitting `action` triggers the matching tone action.',
+      live2dProfile: 'Action profile', live2dProfileGeneric: 'Generic fallback ({n} built-in actions)', live2dProfileLoaded: '{name} ({n} standard actions)',
+      live2dProfilePath: 'Profile path (optional)', live2dProfilePathNote: 'Leave blank to auto-load *.pet.json / pet-profile.json next to the model or a built-in profile.',
+      outfitSwitches: 'Model switches',
       chestClothes: 'Chest clothing', chestClothesNote: 'Keep her chest clothing on in every pose.',
       steelBasin: 'Steel basin', steelBasinNote: 'Keep the big steel basin on.',
       longSkirt: 'Long skirt', longSkirtNote: 'Switch to the long skirt; off restores the default skirt.',
@@ -334,7 +341,10 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
   // Pending `speech-start` notifications from the native host, keyed by clip id.
   let speechStartWaiters = new Map()
   let idCounter = 0
-  const live2d = { key: '', app: null, model: null, visible: null, box: null, error: '', chestIndex: -1, basinIndex: -1, skirtIndex: -1, bodyIndex: -1, basinForced: false, skirtForced: false, gesture: false, parts: null }
+  const live2d = { key: '', app: null, model: null, visible: null, box: null, error: '', gesture: false, parts: null, toggleForced: new Set(), listeningPoseIds: new Set(), activeExpression: null }
+  const activeProfile = () => state?.status?.live2d?.profile ?? null
+  const activeProfileState = () => state?.status?.live2d?.profileState ?? {}
+  const activePhysics = () => activeProfile()?.physics ?? DEFAULT_PHYSICS
   // One listener for the page: a resize changes the pet box, and a DPR change
   // (moving to another monitor) also announces itself this way.
   window.addEventListener('resize', () => syncLive2dResolution())
@@ -1004,8 +1014,12 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     }
     // A new rig brings a different parameter set: forget both the active cues and the probes.
     // No closing clip here — the model that raised the hand is already gone.
+    clearMessageAction(false)
     clearBody(false)
     body.presence.clear()
+    live2d.toggleForced.clear()
+    live2d.listeningPoseIds.clear()
+    live2d.activeExpression = null
     live2d.visible = null
     live2d.box = null
     els.canvas.classList.add('hidden')
@@ -1111,24 +1125,22 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     live2d.error = ''
     live2d.gesture = false
     live2d.parts = null
-    // Cached once per model: -1 means this rig has no such outfit parameter at all
-    // (a foreign model must never be written blindly — the outfit switches included).
-    try { live2d.chestIndex = internal.coreModel.getParameterIndex('Clothes3') } catch { live2d.chestIndex = -1 }
-    try { live2d.basinIndex = internal.coreModel.getParameterIndex('key10') } catch { live2d.basinIndex = -1 }
-    try { live2d.skirtIndex = internal.coreModel.getParameterIndex('Clothes1') } catch { live2d.skirtIndex = -1 }
-    try { live2d.bodyIndex = internal.coreModel.getParameterIndex('Clothes2') } catch { live2d.bodyIndex = -1 }
-    live2d.basinForced = false
-    live2d.skirtForced = false
+    live2d.toggleForced.clear()
+    live2d.listeningPoseIds.clear()
+    live2d.activeExpression = null
+    body.presence.clear()
     panelNote = t('loaded', { name: info.modelName || '' })
-    report('info', `Live2D model loaded: ${info.modelName || 'unnamed'}`)
+    report('info', `Live2D model loaded: ${info.modelName || 'unnamed'} (profile=${activeProfile()?.id || 'generic'})`)
     els.sprite.classList.add('hidden')
     els.canvas.classList.remove('hidden')
     app.ticker.add(() => {
       if (!live2d.model) return
       try {
         const core = live2d.model.internalModel.coreModel
+        const mouthId = activePhysics().mouth || 'ParamMouthOpenY'
+        if (!hasParameter(core, mouthId)) return
         const mouth = clamp(Number(cfg.physics?.mouthAmp ?? 0.65), 0, 1)
-        core.setParameterValueById('ParamMouthOpenY', talking ? mouthLevel * mouth : 0)
+        core.setParameterValueById(mouthId, talking ? mouthLevel * mouth : 0)
       } catch {}
     })
     fitLive2d()
@@ -1387,60 +1399,32 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
   // Added after physics and pose, just before the draw, so nothing downstream overwrites it.
   function applyGaze(core) {
     if (Math.abs(gaze.x) < 0.01 && Math.abs(gaze.y) < 0.01 && Math.abs(gaze.ex) < 0.01 && Math.abs(gaze.ey) < 0.01) return
-    core.addParameterValueById('ParamAngleX', gaze.x)
-    core.addParameterValueById('ParamAngleY', gaze.y)
+    const channels = activePhysics().gaze || DEFAULT_PHYSICS.gaze
+    if (hasParameter(core, channels.headX)) core.addParameterValueById(channels.headX, gaze.x)
+    if (hasParameter(core, channels.headY)) core.addParameterValueById(channels.headY, gaze.y)
     // The eyes lead the head a little; it reads as attention rather than a stiff turn.
-    core.addParameterValueById('ParamEyeBallX', gaze.ex)
-    core.addParameterValueById('ParamEyeBallY', gaze.ey)
+    if (hasParameter(core, channels.eyeX)) core.addParameterValueById(channels.eyeX, gaze.ex)
+    if (hasParameter(core, channels.eyeY)) core.addParameterValueById(channels.eyeY, gaze.ey)
   }
 
-  // ---- body cues: 〔脸红〕 -------------------------------------------------
-  // A cue is a short instruction the bubble does not print; the page turns it into Live2D parameter
-  // writes. Presets only touch the rig's own face and hand switches (key1–key13, Movement1–3) plus a
-  // few standard head parameters. The body-lean channels (`LeanInput`, `PositionX`, `AngleZ`) are
-  // deliberately left alone, so no gesture can tip her forward.
-  const BODY_PRESETS = {
-    // 脸
-    脸红: { key7: 1 },
-    落泪: { key2: 1 },
-    流泪: { key2: 1 },
-    冷汗: { key13: 1 },
-    黑脸: { key1: 1 },
-    圈圈眼: { key3: 1, key4: 0, key5: 0, key6: 0 },
-    爱心眼: { key4: 1, key3: 0, key5: 0, key6: 0 },
-    '＞＜': { key5: 1, key3: 0, key4: 0, key6: 0 },
-    屑眼: { key6: 1, key3: 0, key4: 0, key5: 0 },
-    大牙: { key9: 1 },
-    加载: { key8: 1 },
-    眼镜: { key11: 1 },
-    单片眼镜: { key12: 1 },
-    钢盆: { key10: 1 },
-    闭眼: { ParamEyeLOpen: 0.05, ParamEyeROpen: 0.05 },
-    睁眼: { ParamEyeLOpen: 1, ParamEyeROpen: 1 },
-    微笑: { ParamMouthForm: 1 },
-    抿嘴: { ParamMouthForm: -1 },
-    张嘴: { ParamMouthOpenY: 0.9 },
-    // 手：由动作片段驱动（片段里会抬手臂并切开道具），不靠单独写参数
-    竖食指: { clips: ['竖手指切出来动画', '竖手指切回默认'] },
-    狗尾草: { clips: ['狗尾草切换出来', '狗尾草切回默认手'] },
-    举手: { clips: ['默认手切举手', '举手切默认手'] },
-    抚胸: { Movement2: 1, Movement1: 0, Movement3: 0 },
-    收手: { Movement1: 0, Movement2: 0, Movement3: 0 },
-    // 组合
-    害羞: { key7: 1, key5: 1, key3: 0, key4: 0, key6: 0 },
-    得意: { key6: 1, key9: 1, key3: 0, key4: 0, key5: 0 },
-    感动: { key2: 1, key7: 1 },
-    委屈: { key2: 1, key5: 1, key3: 0, key4: 0, key6: 0 },
-    无语: { key13: 1, key6: 1, key3: 0, key4: 0, key5: 0 },
-  }
-
+  // ---- semantic actions & body cues ---------------------------------------
+  // Four-layer composition:
+  //   0. Idle motion / physics / blink / gaze
+  //   1. Message-level base action (`say({ action })`, held across all chunks of one message)
+  //   2. Inline transient cue (`〔词〕`, fades after `hold` seconds and falls back to Layer 1)
+  //   3. Persistent profile toggles (e.g. outfit/body switches, outermost protection)
   const BODY_HOLD_MS = 3200
   const CUE = /〔([^〕]*)〕/g
-  // id -> { target, current, until }
-  const body = { entries: new Map(), presence: new Map() }
+  // Layer 1: message-level base state
+  const messageBody = { batch: null, id: null, entries: new Map(), expression: null, slots: new Set() }
+  // Layer 2: inline transient cue state; `presence` caches parameter availability per rig.
+  const body = { entries: new Map(), expression: null, expressionUntil: 0, presence: new Map() }
+  // Active paired-clip slots: slot -> { layer, opening, closing, timer }
+  const slotClips = new Map()
 
   /** Cache which parameters this rig actually has: a foreign model must never be written blindly. */
   function hasParameter(core, id) {
+    if (!id || !core) return false
     if (body.presence.has(id)) return body.presence.get(id)
     let present = false
     try { present = typeof core.getParameterIndex === 'function' && core.getParameterIndex(id) >= 0 } catch { present = false }
@@ -1448,44 +1432,59 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     return present
   }
 
-  function setBodyTarget(params, until) {
-    for (const [id, value] of Object.entries(params)) {
-      const previous = body.entries.get(id)
-      body.entries.set(id, { target: value, current: previous ? previous.current : 0, until })
+  function setEntryTarget(map, params, until) {
+    for (const [id, value] of Object.entries(params || {})) {
+      if (!Number.isFinite(Number(value))) continue
+      const previous = map.get(id)
+      map.set(id, { target: Number(value), current: previous ? previous.current : 0, until })
     }
   }
 
-  /** Apply the tokens of one cue. Unknown names are ignored so a typo never breaks the line. */
-  function runCue(tokens, holdMs) {
-    const until = performance.now() + holdMs
-    for (const token of tokens) {
-      if (token === '恢复' || token === '收起') { stopHands(); body.entries.clear(); continue }
-      if (token.startsWith('-')) {
-        const preset = BODY_PRESETS[token.slice(1)]
-        if (preset?.clips) { closeHand(token.slice(1)); continue }
-        if (preset) setBodyTarget(Object.fromEntries(Object.keys(preset).map(id => [id, 0])), until)
-        continue
-      }
-      const direct = /^([\w.]+)\s*=\s*(-?\d+(?:\.\d+)?)$/.exec(token)
-      if (direct) { setBodyTarget({ [direct[1]]: Number(direct[2]) }, until); continue }
-      const preset = BODY_PRESETS[token]
-      if (!preset) continue
-      // A hand cue is a motion clip, not a parameter: the clip raises the arm and splits the prop.
-      if (preset.clips) openHand(token, holdMs)
-      else setBodyTarget(preset, until)
-    }
+  function findExpression(nameOrFile) {
+    if (!nameOrFile || !live2d.model) return null
+    const target = String(nameOrFile).replace(/\\/g, '/').toLowerCase()
+    const targetBase = target.split('/').pop()
+    const definitions = live2d.model?.internalModel?.motionManager?.expressionManager?.definitions
+      || live2d.model?.internalModel?.settings?.expressions
+      || []
+    const index = definitions.findIndex(entry => {
+      const file = String(entry?.File ?? '').replace(/\\/g, '/').toLowerCase()
+      const name = String(entry?.Name ?? '').toLowerCase()
+      return name === target || file === target || file.endsWith(`/${target}`) || file.split('/').pop() === targetBase
+    })
+    return index >= 0 ? { index, key: target } : null
   }
 
-  // ---- hand cues: played as the model's own clips -------------------------
-  // Writing `Movement3` alone does nothing visible on this rig — the arm is animated, so the hand
-  // has to come from the clip that raises it. The raw clips are exposed by the server as a `Clips`
-  // group and found here by file name.
-  const handTimers = new Map()
+  function syncExpression(now = performance.now()) {
+    if (body.expression && now >= body.expressionUntil) {
+      body.expression = null
+      body.expressionUntil = 0
+    }
+    const desired = body.expression || messageBody.expression || null
+    if (desired === live2d.activeExpression) return
+    const manager = live2d.model?.internalModel?.motionManager?.expressionManager
+    if (!desired) {
+      live2d.activeExpression = null
+      try { manager?.resetExpression?.() } catch {}
+      return
+    }
+    const found = findExpression(desired)
+    if (!found || typeof live2d.model?.expression !== 'function') {
+      live2d.activeExpression = desired
+      return
+    }
+    live2d.activeExpression = desired
+    try { live2d.model.expression(found.index) } catch {}
+  }
 
   function findMotion(name) {
+    const target = String(name ?? '').replace(/\\/g, '/').toLowerCase()
     const definitions = live2d.model?.internalModel?.motionManager?.definitions || {}
     for (const [group, entries] of Object.entries(definitions)) {
-      const index = (entries || []).findIndex(entry => String(entry?.File ?? '').includes(name))
+      const index = (entries || []).findIndex(entry => {
+        const file = String(entry?.File ?? '').replace(/\\/g, '/').toLowerCase()
+        return file.includes(target)
+      })
       if (index >= 0) return { group, index }
     }
     return null
@@ -1500,62 +1499,215 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     } catch { return false }
   }
 
-  /** Raise the hand, then play the closing clip when the hold is over. */
-  function openHand(name, holdMs) {
-    const preset = BODY_PRESETS[name]
-    if (!preset?.clips) return false
-    clearTimeout(handTimers.get(name))
-    if (!playClip(preset.clips[0])) return false
-    handTimers.set(name, setTimeout(() => {
-      handTimers.delete(name)
-      playClip(preset.clips[1])
-    }, Math.max(300, holdMs)))
+  function closeSlot(slot, playClosing = true) {
+    const active = slotClips.get(slot)
+    if (!active) return
+    clearTimeout(active.timer)
+    slotClips.delete(slot)
+    messageBody.slots.delete(slot)
+    if (playClosing && active.closing) playClip(active.closing)
+  }
+
+  function openSlotClips(spec, { layer, holdMs }) {
+    if (!Array.isArray(spec.clips) || spec.clips.length < 2) return false
+    const [opening, closing] = spec.clips
+    const slot = spec.slot || opening
+    const existing = slotClips.get(slot)
+    if (existing) {
+      clearTimeout(existing.timer)
+      slotClips.delete(slot)
+      messageBody.slots.delete(slot)
+      if (existing.opening !== opening && existing.closing) playClip(existing.closing)
+    }
+    if (!playClip(opening)) return false
+    const record = { layer, opening, closing, timer: null }
+    if (layer === 'cue') {
+      record.timer = setTimeout(() => {
+        if (slotClips.get(slot) !== record) return
+        slotClips.delete(slot)
+        if (closing) playClip(closing)
+      }, Math.max(300, holdMs))
+    } else {
+      messageBody.slots.add(slot)
+    }
+    slotClips.set(slot, record)
     return true
   }
 
-  function closeHand(name) {
-    const preset = BODY_PRESETS[name]
-    if (!preset?.clips) return
-    clearTimeout(handTimers.get(name))
-    handTimers.delete(name)
-    playClip(preset.clips[1])
+  function applyActionSpec(spec, { layer = 'cue', holdMs = BODY_HOLD_MS } = {}) {
+    if (!spec) return
+    const until = layer === 'message' ? Infinity : performance.now() + holdMs
+    const map = layer === 'message' ? messageBody.entries : body.entries
+    if (spec.params) setEntryTarget(map, spec.params, until)
+    if (spec.expression) {
+      if (layer === 'message') messageBody.expression = spec.expression
+      else {
+        body.expression = spec.expression
+        body.expressionUntil = until
+      }
+      syncExpression()
+    }
+    if (spec.clips) openSlotClips(spec, { layer, holdMs })
+    else if (spec.motion) playClip(spec.motion)
   }
 
-  function stopHands() {
-    for (const name of [...handTimers.keys()]) closeHand(name)
+  function setMessageAction(batch, rawAction) {
+    if (messageBody.batch === batch) return
+    clearMessageAction(true)
+    messageBody.batch = batch
+    if (!rawAction) return
+    const resolved = resolveActionSpec(activeProfile(), rawAction)
+    if (!resolved) {
+      report('info', `action skipped (no mapping): ${rawAction}`)
+      return
+    }
+    messageBody.id = resolved.id
+    if (resolved.id === 'neutral') return
+    applyActionSpec(resolved.spec, { layer: 'message' })
   }
 
-  /** Every frame: ease each cue parameter toward its target, then release it once the hold is over. */
+  function clearMessageAction(close) {
+    messageBody.batch = null
+    messageBody.id = null
+    messageBody.expression = null
+    for (const slot of [...messageBody.slots]) closeSlot(slot, close)
+    if (close) {
+      const now = performance.now()
+      for (const entry of messageBody.entries.values()) { entry.target = 0; entry.until = now }
+      syncExpression(now)
+      return
+    }
+    messageBody.entries.clear()
+    syncExpression()
+  }
+
+  /** Apply the tokens of one cue. Unknown names are ignored so a typo never breaks the line. */
+  function runCue(tokens, holdMs, explicitHold = false) {
+    const profile = activeProfile()
+    for (const token of tokens) {
+      const canonical = normalizeActionId(token)
+      if (canonical === 'neutral') { clearBody(true); continue }
+      if (token.startsWith('-')) {
+        const resolved = resolveActionSpec(profile, token.slice(1))
+        if (!resolved) continue
+        if (resolved.spec.clips) {
+          const slot = resolved.spec.slot || resolved.spec.clips[0]
+          if (slotClips.get(slot)?.layer === 'cue') closeSlot(slot, true)
+        }
+        if (resolved.spec.expression && body.expression === resolved.spec.expression) {
+          body.expression = null
+          body.expressionUntil = 0
+          syncExpression()
+        }
+        if (resolved.spec.params) {
+          const now = performance.now()
+          for (const id of Object.keys(resolved.spec.params)) {
+            const entry = body.entries.get(id)
+            if (entry) { entry.target = 0; entry.until = now }
+          }
+        }
+        continue
+      }
+      // Escape hatch for direct parameter debugging.
+      const direct = /^([\w.]+)\s*=\s*(-?\d+(?:\.\d+)?)$/.exec(token)
+      if (direct) { setEntryTarget(body.entries, { [direct[1]]: Number(direct[2]) }, performance.now() + holdMs); continue }
+      const resolved = resolveActionSpec(profile, token)
+      if (!resolved) continue
+      const effectiveHold = explicitHold ? holdMs : (Number(resolved.spec.hold) > 0 ? Number(resolved.spec.hold) * 1000 : holdMs)
+      applyActionSpec(resolved.spec, { layer: 'cue', holdMs: effectiveHold })
+    }
+  }
+
+  /** Apply Layer 3 persistent profile toggles (e.g. outfit/body switches). */
+  function applyToggles(core) {
+    const profile = activeProfile()
+    const toggles = Array.isArray(profile?.toggles) ? profile.toggles : []
+    if (!toggles.length) return
+    const valueOpts = { profileState: activeProfileState(), legacyLive2d: cfg?.live2d }
+    for (const toggle of toggles) {
+      const value = resolveToggleValue(profile, toggle, valueOpts)
+      if (toggle.type === 'enum') {
+        const option = (toggle.options || []).find(opt => opt.value === value) || toggle.options?.[0]
+        if (!option?.params) continue
+        for (const [id, target] of Object.entries(option.params)) {
+          if (!hasParameter(core, id)) continue
+          // Float32 tolerance: Cubism reads 0.4 back as 0.40000000596…
+          if (Math.abs(core.getParameterValueById(id) - target) > 0.001) {
+            core.setParameterValueById(id, target)
+          }
+        }
+        continue
+      }
+      const forcedKey = `${profile.id}:${toggle.id}`
+      if (value === true) {
+        for (const [id, target] of Object.entries(toggle.on || {})) {
+          if (!hasParameter(core, id)) continue
+          if (Math.abs(core.getParameterValueById(id) - target) > 0.001) {
+            core.setParameterValueById(id, target)
+          }
+        }
+        live2d.toggleForced.add(forcedKey)
+      } else if (live2d.toggleForced.has(forcedKey)) {
+        live2d.toggleForced.delete(forcedKey)
+        if (toggle.off) {
+          for (const [id, target] of Object.entries(toggle.off)) {
+            if (!hasParameter(core, id)) continue
+            core.setParameterValueById(id, target)
+          }
+        }
+      }
+    }
+  }
+
+  /** Every frame: ease Layer 1 (message base), then Layer 2 (inline cues), then Layer 3 (toggles). */
   function applyBody(core, dt) {
-    if (!body.entries.size) return
     const now = performance.now()
     const blend = 1 - Math.exp(-16 * dt)
-    for (const [id, entry] of [...body.entries]) {
-      if (!hasParameter(core, id)) { body.entries.delete(id); continue }
-      if (now >= entry.until) entry.target = 0
-      entry.current += (entry.target - entry.current) * blend
-      try { core.setParameterValueById(id, entry.current) } catch { body.entries.delete(id); continue }
-      // Written one last time as it settles, so a part never freezes half-way through a fade.
-      if (entry.target === 0 && Math.abs(entry.current) < 0.01) body.entries.delete(id)
+    if (messageBody.entries.size) {
+      for (const [id, entry] of [...messageBody.entries]) {
+        if (!hasParameter(core, id)) { messageBody.entries.delete(id); continue }
+        if (now >= entry.until) entry.target = 0
+        entry.current += (entry.target - entry.current) * blend
+        // If Layer 2 currently owns this channel, keep Layer 1's smoothed state without writing over it.
+        if (!body.entries.has(id)) {
+          try { core.setParameterValueById(id, entry.current) } catch { messageBody.entries.delete(id); continue }
+        }
+        if (entry.target === 0 && Math.abs(entry.current) < 0.01) messageBody.entries.delete(id)
+      }
     }
+    if (body.entries.size) {
+      for (const [id, entry] of [...body.entries]) {
+        if (!hasParameter(core, id)) { body.entries.delete(id); continue }
+        if (now >= entry.until) entry.target = 0
+        entry.current += (entry.target - entry.current) * blend
+        try { core.setParameterValueById(id, entry.current) } catch { body.entries.delete(id); continue }
+        if (entry.target === 0 && Math.abs(entry.current) < 0.01) body.entries.delete(id)
+      }
+    }
+    if (body.expression && now >= body.expressionUntil) syncExpression(now)
+    applyToggles(core)
   }
 
   /**
-   * Drop every cue. `close` runs the hand's closing clip and fades the face out instead of dropping
-   * it on the floor: a hand raised by a cue must never be left up after the line is over.
+   * Drop every inline cue (Layer 2). `close` plays closing clips and fades parameters out instead
+   * of snapping them off abruptly.
    */
   function clearBody(close) {
-    for (const [name, timer] of handTimers) {
-      clearTimeout(timer)
-      if (close) playClip(BODY_PRESETS[name]?.clips?.[1])
+    for (const [slot, record] of [...slotClips]) {
+      if (record.layer === 'cue') closeSlot(slot, close)
     }
-    handTimers.clear()
     if (close) {
       const now = performance.now()
       for (const entry of body.entries.values()) { entry.target = 0; entry.until = now }
+      body.expression = null
+      body.expressionUntil = 0
+      syncExpression(now)
       return
     }
     body.entries.clear()
+    body.expression = null
+    body.expressionUntil = 0
+    syncExpression()
   }
 
   /**
@@ -1571,10 +1723,11 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       display += source.slice(last, match.index)
       let raw = match[1].trim()
       let hold = BODY_HOLD_MS
+      let explicitHold = false
       const timed = /^(.*?):\s*(\d+(?:\.\d+)?)$/.exec(raw)
-      if (timed) { raw = timed[1].trim(); hold = clamp(Number(timed[2]) * 1000, 200, 60000) }
+      if (timed) { raw = timed[1].trim(); hold = clamp(Number(timed[2]) * 1000, 200, 60000); explicitHold = true }
       const tokens = raw.split(/[\s、,，]+/).filter(Boolean)
-      if (tokens.length) cues.push({ at: [...display].length, tokens, hold })
+      if (tokens.length) cues.push({ at: [...display].length, tokens, hold, explicitHold })
       last = match.index + match[0].length
     }
     display += source.slice(last)
@@ -1612,21 +1765,14 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     core.setParameterValueById('ParamEyeROpen', value)
   }
 
-  // Idle sway. This rig gets its body and leg motion from its own physics chain: the physics
-  // (大肥鱼.physics3.json) takes PositionX/Y/Z, AngleX/Y/Z, LeanInput and ParamBreath as inputs and
-  // carries them into the chest, hips and — via HipAngleX + PositionZ — the legs (`LEGAngleZ2`).
-  // Only the *body* channels are driven here. The head is deliberately left alone: `AngleZ` is head
-  // roll and `LeanInput` is the "lean forward" input, so either one turns her away from the front.
-  // Periods are non-harmonic (7.9 / 11.3 / 13.7 s) so the motion never visibly repeats.
-  const idleSwayChannels = [
-    { id: 'PositionZ', period: 13.7, amplitude: 0.28, phase: 1.1 },
-    { id: 'PositionY', period: 7.9, amplitude: 0.5, phase: 2.3 },
-  ]
+  // Idle sway channels come from the active profile's `physics.idleSway` (falling back to standard
+  // `ParamBodyAngleY` for generic models without a profile).
 
   function updatePetPhysics(internal, deltaSeconds) {
     const dt = clamp(deltaSeconds, 0, 1 / 30)
     sway.time += dt
     const tuning = cfg.physics || {}
+    const physicsSpec = activePhysics()
     const target = performance.now() - sway.lastInput < 80 ? sway.target : 0
     // Underdamped spring: acceleration follows the drag, then overshoots on release.
     sway.velocity += (Number(tuning.swayStiffness ?? 100) * (target - sway.angle) - Number(tuning.swayDamping ?? 9) * sway.velocity) * dt
@@ -1636,68 +1782,46 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     // Ease the sway in and out instead of switching it, or every gesture starts with a visible jump.
     sway.settle += ((idle ? 1 : 0) - sway.settle) * Math.min(1, dt * 2.5)
     const amount = Number(tuning.idleSway ?? 0.4) * sway.settle
-    for (const channel of idleSwayChannels) {
-      core.addParameterValueById(channel.id, amount * channel.amplitude * Math.sin((sway.time * 2 * Math.PI) / channel.period + channel.phase))
-    }
-    // AngleZ is the head-roll input: it carries the drag spring only, never an idle wave.
-    core.addParameterValueById('AngleZ', sway.angle)
-    // PositionX is the body lean: the drag spring plus the slowest of the body waves.
-    core.addParameterValueById('PositionX', sway.angle * 0.45 + amount * 0.35 * Math.sin((sway.time * 2 * Math.PI) / 11.3))
-    // The rig's built-in breath already writes ParamBreath; this is only a gentle extra push so the
-    // chest keeps lifting when the model is still. Keep it small or the breathing doubles.
-    core.addParameterValueById('ParamBreath', amount * 0.03 * Number(tuning.breath ?? 3.9) * Math.sin(sway.time * 1.5))
-    // Every pose keeps her chest clothing on (`Exp3/胸口衣服` is just Clothes3 = 1). Only corrected when
-    // something actually moved it, so a future outfit toggle is not fought every single frame.
-    if (cfg?.live2d?.chestClothes !== false && live2d.chestIndex >= 0 && core.getParameterValueById('Clothes3') !== 1) {
-      core.setParameterValueById('Clothes3', 1)
-    }
-    // The other two outfit switches follow the same rule: while on, the item is kept on in
-    // every pose (`Exp3/钢盆` is key10 = 1, `Exp3/裙子切换` is Clothes1 = -1 — the physics
-    // chain reads Clothes1, so the correction lands before it runs). Switching back off
-    // restores the rig's default once, instead of leaving the forced value behind forever.
-    if (cfg?.live2d?.steelBasin === true && live2d.basinIndex >= 0) {
-      if (core.getParameterValueById('key10') !== 1) core.setParameterValueById('key10', 1)
-      live2d.basinForced = true
-    } else if (live2d.basinForced) {
-      live2d.basinForced = false
-      if (live2d.basinIndex >= 0) core.setParameterValueById('key10', 0)
-    }
-    if (cfg?.live2d?.longSkirt === true && live2d.skirtIndex >= 0) {
-      if (core.getParameterValueById('Clothes1') !== -1) core.setParameterValueById('Clothes1', -1)
-      live2d.skirtForced = true
-    } else if (live2d.skirtForced) {
-      live2d.skirtForced = false
-      if (live2d.skirtIndex >= 0) core.setParameterValueById('Clothes1', 0)
-    }
-    // Body type: `Exp3/默认体型·体型1·体型2` are Clothes2 = 0 / 0.4 / 1 (Add onto the 0
-    // baseline), and the physics chain reads Clothes2 — so the selection is corrected
-    // here, before it runs. The 0.4 step compares with a tolerance: Cubism stores
-    // float32, which reads back as 0.40000000596… and would "differ" every frame.
-    if (live2d.bodyIndex >= 0) {
-      const bodyValue = cfg?.live2d?.bodyType === 'type2' ? 1 : cfg?.live2d?.bodyType === 'type1' ? 0.4 : 0
-      if (Math.abs(core.getParameterValueById('Clothes2') - bodyValue) > 0.001) {
-        core.setParameterValueById('Clothes2', bodyValue)
+    for (const channel of physicsSpec.idleSway || []) {
+      if (hasParameter(core, channel.id)) {
+        core.addParameterValueById(channel.id, amount * channel.amplitude * Math.sin((sway.time * 2 * Math.PI) / channel.period + channel.phase))
       }
     }
-    // Listening pose — lean forward (`LeanInput`, the same input `Exp3/前倾` uses), the "loading"
-    // glasses (`key8`) and the smug eyes (`key6`). It is held while she records *and* while the
-    // transcript is being worked out, and only released once the result (or the failure) is in.
+    if (physicsSpec.dragRoll && hasParameter(core, physicsSpec.dragRoll)) {
+      core.addParameterValueById(physicsSpec.dragRoll, sway.angle)
+    }
+    if (physicsSpec.dragLean && hasParameter(core, physicsSpec.dragLean)) {
+      core.addParameterValueById(physicsSpec.dragLean, sway.angle * 0.45 + amount * 0.35 * Math.sin((sway.time * 2 * Math.PI) / 11.3))
+    }
+    if (physicsSpec.breath && hasParameter(core, physicsSpec.breath)) {
+      core.addParameterValueById(physicsSpec.breath, amount * 0.03 * Number(tuning.breath ?? 3.9) * Math.sin(sway.time * 1.5))
+    }
+    // Apply toggles before physics runs so physics-linked outfit parameters take effect immediately.
+    applyToggles(core)
+    // Listening pose comes from the active profile (`poses.listening`), skipped cleanly on generic models.
+    const listeningPose = activeProfile()?.poses?.listening
     talk.settle += (((talk.active || talk.busy || wake.collectUntil > 0) ? 1 : 0) - talk.settle) * Math.min(1, dt * 6)
-    if (talk.settle > 0.01) {
-      // Absolute, not additive: no motion writes `LeanInput`, so `addParameterValueById` piled the
-      // lean up frame after frame and it stayed on her long after the turn ended.
-      core.setParameterValueById('LeanInput', -Math.abs(Number(cfg?.voice?.lean ?? 14)) * talk.settle)
-      core.setParameterValueById('key3', 0)
-      core.setParameterValueById('key5', 0)
-      core.setParameterValueById('key6', 1)
-      core.setParameterValueById('key8', 1)
+    if (listeningPose && talk.settle > 0.01) {
+      if (listeningPose.leanParam && hasParameter(core, listeningPose.leanParam)) {
+        const sign = Number(listeningPose.leanSign) >= 0 ? 1 : -1
+        core.setParameterValueById(listeningPose.leanParam, sign * Math.abs(Number(cfg?.voice?.lean ?? 14)) * talk.settle)
+        live2d.listeningPoseIds.add(listeningPose.leanParam)
+      }
+      for (const [id, value] of Object.entries(listeningPose.params || {})) {
+        if (!hasParameter(core, id)) continue
+        core.setParameterValueById(id, value)
+        live2d.listeningPoseIds.add(id)
+      }
       talk.posed = true
     } else if (talk.posed) {
-      core.setParameterValueById('key6', 0)
-      core.setParameterValueById('key8', 0)
-      // The pose is written absolutely, so its last value would otherwise stay in the frame's saved
-      // parameters for ever; here the lean eases out to exactly upright.
-      core.setParameterValueById('LeanInput', 0)
+      if (listeningPose) {
+        for (const id of Object.keys(listeningPose.params || {})) {
+          if (hasParameter(core, id)) core.setParameterValueById(id, 0)
+        }
+        if (listeningPose.leanParam && hasParameter(core, listeningPose.leanParam)) {
+          core.setParameterValueById(listeningPose.leanParam, 0)
+        }
+      }
       talk.posed = false
     }
     // Blinking writes the eye parameters outright, so it must not run while a gesture animates them.
@@ -1721,14 +1845,11 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     }
   }
 
-  // The channels the listening pose writes. It is a parameter pose, not a motion, so when the turn
-  // ends nothing in the rig puts them back: the lean used to stay on her until the next click.
-  const listeningIds = new Set(['LeanInput', 'key3', 'key5', 'key6', 'key8'])
-
   function releaseListeningPose() {
     const internal = live2d.model?.internalModel
-    if (!internal) return
-    resetParameters(internal.coreModel, listeningIds)
+    if (!internal || !live2d.listeningPoseIds.size) return
+    resetParameters(internal.coreModel, live2d.listeningPoseIds)
+    live2d.listeningPoseIds.clear()
   }
 
   function resetPose(model) {
@@ -1736,6 +1857,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     const internal = model.internalModel
     try { internal?.motionManager?.stopAllMotions() } catch (error) { report('warn', `motion reset failed: ${error.message}`) }
     // A cue belongs to the line that wrote it: once the pose is reset, the face goes back too.
+    clearMessageAction(true)
     clearBody(true)
     resetParameters(internal?.coreModel)
   }
@@ -1771,7 +1893,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
   function restoreAfterGesture(internal) {
     if (!live2d.gesture) return
     live2d.gesture = false
-    restorePartOpacities(internal, live2d.parts)
+    if (activeProfile()?.reset?.restorePartOpacities !== false) restorePartOpacities(internal, live2d.parts)
     resetParameters(internal?.coreModel)
   }
 
@@ -1779,11 +1901,19 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     const model = live2d.model
     if (!model || !window.PIXI || !window.PIXI.live2d) return false
     const groups = model.internalModel.motionManager.definitions || {}
+    const idlePatterns = Array.isArray(activeProfile()?.motions?.idle) && activeProfile().motions.idle.length
+      ? activeProfile().motions.idle.map(name => String(name).toLowerCase())
+      : ['idle.motion3.json']
+    const isIdleFile = fileRef => {
+      const normalized = String(fileRef ?? '').replace(/\\/g, '/').toLowerCase()
+      const base = normalized.split('/').pop()
+      return idlePatterns.some(pat => normalized === pat || base === pat || normalized.endsWith(`/${pat}`))
+    }
     // `Clips` is the raw hand-gesture library for body cues: a click must not play half an arm
     // motion, so it is skipped here and only the composed scenes take part in the tap gesture.
     const clips = Object.entries(groups)
       .filter(([group]) => !/^idle$/i.test(group) && group !== 'Clips')
-      .flatMap(([group, entries]) => entries.flatMap((clip, index) => /(?:^|\/)idle\.motion3\.json$/i.test(clip?.File ?? '') ? [] : [{ group, index }]))
+      .flatMap(([group, entries]) => entries.flatMap((clip, index) => isIdleFile(clip?.File) ? [] : [{ group, index }]))
     if (!clips.length) return false
     const choices = clips.length === 1 ? clips : clips.filter(clip => `${clip.group}:${clip.index}` !== live2d.lastClip)
     // Never let the previous gesture bleed into this one: back to the resting pose first.
@@ -3086,7 +3216,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
         recorded = true
         if (historyText) recordBubbleHistory(historyText)
       }
-      for (const cue of due) runCue(cue.tokens, cue.hold)
+      for (const cue of due) runCue(cue.tokens, cue.hold, cue.explicitHold === true)
       if (pending) schedule()
     }
     state.beginCues = () => { state.activateCues(performance.now()); schedule() }
@@ -3112,6 +3242,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     queue.push(...chunks.map((chunk, index) => ({
       ...chunk,
       batch: batchKey,
+      messageAction: typeof batch?.action === 'string' ? batch.action : '',
       hideTrailingPunctuation,
       historyText: index === 0 ? message : null,
     })))
@@ -3122,8 +3253,9 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     const preview = queuedPreview
     queuedPreview = null
     const chunk = queue.shift()
-    if (!chunk) { current = null; currentPlayback = null; hideBubble(); return }
+    if (!chunk) { current = null; currentPlayback = null; clearMessageAction(true); hideBubble(); return }
     current = chunk
+    setMessageAction(chunk.batch, chunk.messageAction)
     const playback = currentPlayback = new AbortController()
     const { signal } = playback
     const continuing = preview?.chunk === chunk
@@ -3232,6 +3364,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     queuedPreview = null
     queue = []
     current = null
+    clearMessageAction(true)
     sendHost({ t: 'stop-speech' })
     setTalking(false)
     hideBubble()
@@ -3251,6 +3384,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     currentPlayback = null
     queuedPreview = null
     queue = dropSpeechBatch(queue, batch)
+    clearMessageAction(true)
     sendHost({ t: 'stop-speech' })
     setTalking(false)
     current = null
@@ -4747,31 +4881,54 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     const dynamicBox = checkbox(l2d.dynamicResolution !== false, value => save({ live2d: { dynamicResolution: value } }))
     dynamicBox.checked = l2d.dynamicResolution !== false
     push(row(t('dynamicResolution'), dynamicBox, t('dynamicResolutionNote')))
-    // Outfit switches for this rig's own items (Clothes3 / key10 / Clothes1): each keeps
-    // its item on in every pose while enabled; models without the parameter ignore them.
-    section('model', t('outfitSwitches'))
-    const chestBox = checkbox(l2d.chestClothes !== false, value => save({ live2d: { chestClothes: value } }))
-    chestBox.checked = l2d.chestClothes !== false
-    push(row(t('chestClothes'), chestBox, t('chestClothesNote')))
-    const basinBox = checkbox(l2d.steelBasin === true, value => save({ live2d: { steelBasin: value } }))
-    basinBox.checked = l2d.steelBasin === true
-    push(row(t('steelBasin'), basinBox, t('steelBasinNote')))
-    const skirtBox = checkbox(l2d.longSkirt === true, value => save({ live2d: { longSkirt: value } }))
-    skirtBox.checked = l2d.longSkirt === true
-    push(row(t('longSkirt'), skirtBox, t('longSkirtNote')))
-    // Body type as a three-way segmented switch (Clothes2 = 0 / 0.4 / 1).
-    const bodyTypeOption = (value, labelKey) => {
-      const selected = (l2d.bodyType || 'type2') === value
-      const button = el('button', {
-        type: 'button', class: selected ? 'primary' : '', text: t(labelKey),
-        onclick: () => { if (!selected) save({ live2d: { bodyType: value } }) },
-      })
-      button.setAttribute('aria-pressed', String(selected))
-      return button
+    const autoActionBox = checkbox(l2d.autoActionFromEmotion === true, value => save({ live2d: { autoActionFromEmotion: value } }))
+    autoActionBox.checked = l2d.autoActionFromEmotion === true
+    push(row(t('autoActionFromEmotion'), autoActionBox, t('autoActionFromEmotionNote')))
+    const profileInfo = info.profile || null
+    const supportedCount = Array.isArray(profileInfo?.supportedActions) ? profileInfo.supportedActions.length : 0
+    const profileSummary = profileInfo && profileInfo.source !== 'generic'
+      ? t('live2dProfileLoaded', { name: profileInfo.name || profileInfo.id, n: supportedCount })
+      : t('live2dProfileGeneric', { n: supportedCount })
+    push(row(t('live2dProfile'), el('div', { class: 'note', style: 'margin:0', text: profileSummary })))
+    push(row(t('live2dProfilePath'), textField(l2d.profilePath || '', value => save({ live2d: { profilePath: value.trim() } }), 'pet-profile.json'), t('live2dProfilePathNote')))
+    // Dynamic switches declared by the active profile; hidden when the profile defines none.
+    const toggles = Array.isArray(profileInfo?.toggles) ? profileInfo.toggles : []
+    if (toggles.length > 0) {
+      section('model', t('outfitSwitches'))
+      const isEn = (cfg.language || 'zh') === 'en'
+      const setToggle = async (toggleId, value) => {
+        try {
+          const result = await api('live2d', { action: 'set-toggle', profileId: profileInfo.id, id: toggleId, value })
+          if (result && result.state) applyState(result.state)
+        } catch (error) {
+          panelNote = { kind: 'err', text: t('saveFailed', { e: error.message }) }
+          renderPanel()
+        }
+      }
+      for (const toggle of toggles) {
+        const label = isEn ? (toggle.labelEn || toggle.label) : toggle.label
+        const note = isEn ? (toggle.noteEn || toggle.note || '') : (toggle.note || '')
+        const currentValue = resolveToggleValue(profileInfo, toggle, { profileState: info.profileState, legacyLive2d: l2d })
+        if (toggle.type === 'enum' && Array.isArray(toggle.options)) {
+          const btns = toggle.options.map(option => {
+            const selected = currentValue === option.value
+            const button = el('button', {
+              type: 'button',
+              class: selected ? 'primary' : '',
+              text: isEn ? (option.labelEn || option.label) : option.label,
+              onclick: () => { if (!selected) void setToggle(toggle.id, option.value) },
+            })
+            button.setAttribute('aria-pressed', String(selected))
+            return button
+          })
+          push(row(label, el('div', { class: 'btns', style: 'margin:0' }, btns), note || undefined))
+        } else {
+          const box = checkbox(currentValue === true, value => { void setToggle(toggle.id, value) })
+          box.checked = currentValue === true
+          push(row(label, box, note || undefined))
+        }
+      }
     }
-    push(row(t('bodyType'), el('div', { class: 'btns', style: 'margin:0' }, [
-      bodyTypeOption('default', 'bodyDefault'), bodyTypeOption('type1', 'bodyType1'), bodyTypeOption('type2', 'bodyType2'),
-    ])))
 
     // Physics
     const physics = cfg.physics || {}

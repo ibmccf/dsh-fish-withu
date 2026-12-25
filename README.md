@@ -24,11 +24,14 @@
 - **声音**：离线 Windows 系统语音，或 OpenAI 兼容 / MiniMax 的 HTTP 语音；嘴型跟随响度。
   MiniMax 支持逐句情绪、语气词与停顿，也能边合成边播、调整 HD 声音效果，详见[下文](#语音输入与声音)。
 - **Live2D（可选）**：自带 MIT 渲染器；模型与 Cubism Core 按 Live2D 条款自行准备，默认不加载模型
-  （模型与运行时路径为空），回落到内置小鱼。设置 → 模型里有服装开关（胸衣 / 钢盆 / 长裙）和体型三档（默认 / 体型1 / 体型2），
-  没有这些参数的模型会自动忽略。设置 → 模型里的「动态分辨率」（默认开）会让画布缓冲按显示大小分档缩放：
+  （模型与运行时路径为空），回落到内置小鱼。动作、表情、姿态、物理通道和模型开关均已改为**可插拔旁车 Profile**
+  （`*.pet.json` / `pet-profile.json`）驱动：换其他模型时若无专属配置，会自动隐藏「模型开关」并回退到通用标准参数；
+  设置 → 模型里有「按语气自动联动表情」（默认关）和「配置文件路径（可选）」。
+  设置 → 模型里的「动态分辨率」（默认开）会让画布缓冲按显示大小分档缩放：
   缩小后延迟约 0.6 秒生效，放大立即恢复，纹理使用 mipmap 三线性过滤减少缩小时的闪烁。
-- **身体语法**：台词里写 `〔竖食指〕`、`〔脸红〕`、`〔害羞:6〕`，她就在模型上演出来，气泡和语音里都不出现；
-  预设与语法见 [docs/SCRIPT.md](docs/SCRIPT.md)。
+- **语义动作与句内语法**：`pet_say` / `fishWithU.say()` 支持把语气（`emotion`）和动作（`action`，15 个标准词，消息级保持）分开传入；
+  台词里也可以写 `〔震惊〕`、`〔灵光一现:5〕`、`〔恢复〕` 做句中瞬时动作，气泡和语音里都不出现。
+  词表、兜底规则与 Profile 写法见 [docs/SCRIPT.md](docs/SCRIPT.md)。
 - **桌面手感**：始终置顶、拖动、点击回弹和「啵」声、鼠标穿透、触控轮廓裁切、位置记忆。
 
 ## 安装
@@ -57,7 +60,7 @@
 | `/desktop-pet <文字>` | 让她说一句话 |
 | `/desktop-pet restart` | 只重载鱼你一起插件，不重启 DSH，不影响当前会话；当前录音和播报会中断 |
 | `/desktop-pet show / hide / clear / status / settings` | 显示 / 隐藏 / 清空队列 / 状态 / 打开设置 |
-| `pet_say` 工具 | 模型或插件调用：`{"text":"你好","interrupt":false,"emotion":"happy"}` |
+| `pet_say` 工具 | 模型或插件调用：`{"text":"你好","interrupt":false,"emotion":"happy","action":"greet"}`（`emotion` 只控语气、`action` 只控 Live2D 动作） |
 
 - 右键菜单的「跳过本次对话」只结束正在显示的这一条消息和它的语音，排在后面的消息不受影响。
 - 「气泡历史记录」是独立小窗，列出本次运行出现过的消息（最新在下，按完整消息记录而不是每段气泡），
@@ -144,7 +147,7 @@ API Key 直接填在设置里时存入 DSH 凭据库，不会写进 `settings.js
 
 | 方法 | 说明 |
 |---|---|
-| `say(text, { interrupt, emotion })` | 在气泡里说话；`emotion` 是逐行音色（仅 MiniMax 生效），长文本按标点拆分排队，返回 `{ shown, chunks, dropped }` |
+| `say(text, { interrupt, emotion, action })` | 在气泡里说话；`emotion` 是逐行音色（仅 MiniMax 生效），`action` 是整条消息的 Live2D 标准动作（15 词，见 [docs/SCRIPT.md](docs/SCRIPT.md)），长文本按标点拆分排队，返回 `{ shown, chunks, dropped }` |
 | `clear()` | 清空气泡队列 |
 | `status()` | `{ config, status }`：配置、窗口是否运行、页面是否就绪、Live2D 与语音信息（`status.thinking` 是语音目的地会话是否忙碌） |
 | `thinking()` | `{ active, sessionId, permission }`：语音预计发送到的会话此刻是否正在执行任务、是否卡在权限申请上 |
@@ -164,6 +167,9 @@ API Key 直接填在设置里时存入 DSH 凭据库，不会写进 `settings.js
   B 站 BV1KmxY66EZ3），**不要随本仓库二次分发**。
 - `assets/vendor/` 里随包分发的是 MIT 许可的 `pixi.js` 与 `pixi-live2d-display`（第三方渲染器，
   **不是** Live2D SDK）；完整清单与边界见 [NOTICE](NOTICE)。
+- 想给其他模型定制动作、表情（`.exp3.json` / `.motion3.json`）、聆听姿态或动态开关，只需在模型同目录放一份
+  `pet-profile.json`（或 `<模型名>.pet.json`），或在设置 → 模型里指定路径；格式与内置示例
+  [assets/profiles/dafeiyu.pet.json](assets/profiles/dafeiyu.pet.json) 见 [docs/SCRIPT.md](docs/SCRIPT.md)。
 
 ## 数据与隐私
 
@@ -174,6 +180,8 @@ API Key 直接填在设置里时存入 DSH 凭据库，不会写进 `settings.js
 | 设置（大小、气泡、TTS、Live2D 路径等） | `settings.json` |
 | 窗口位置 | `position.json` |
 | 下载的 Cubism Core / 模型 | `live2d\` |
+| 自定义模型动作配置（可选） | `live2d\profiles\` |
+| 各模型的动态开关状态 | `live2d\profile-state.json` |
 | WebView2 缓存 | `webview2\` |
 
 - **麦克风**：按住说话、启用唤醒词或主动点击「测试麦克风」时才会打开。测试只在本机显示输入响度，
@@ -189,11 +197,11 @@ API Key 直接填在设置里时存入 DSH 凭据库，不会写进 `settings.js
 
 ```
 index.js              Host：工具、命令、窗口生命周期、语音输入、给其他插件的 fishWithU 服务
-lib/                  配置、loopback 服务、Live2D 资源、原生宿主构建、凭据与语音处理
-assets/               桌宠页面（pet.js / pet.css / …）与 MIT 渲染器
+lib/                  配置、loopback 服务、Live2D 资源与 Profile 加载、原生宿主构建、凭据与语音处理
+assets/               桌宠页面（pet.js / pet-actions.js / pet.css / …）、profiles/ 示例与 MIT 渲染器
 helper/PetHost.cs     WPF + WebView2 原生宿主（首次启动编译）
 test/                 纯函数与回归测试（node --test）
-docs/SCRIPT.md        外部调用语言：情绪、语气词、停顿、身体语法
+docs/SCRIPT.md        外部调用语言：语气、标准动作、语气词、停顿、句内语法与 Profile 配置
 locale/               中英文名称与描述
 NOTICE                第三方许可、Live2D 边界与参考项目
 ```
