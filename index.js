@@ -1191,6 +1191,15 @@ export function apply(ctx, config) {
     'voice-destination': previewVoiceDestination,
     sessions: () => conversations(),
     tts: httpVoice,
+    'preview-action': body => {
+      broadcast('preview-action', {
+        kind: String(body?.kind ?? 'reset'),
+        id: String(body?.id ?? ''),
+        file: String(body?.file ?? ''),
+        isIdle: body?.isIdle === true,
+      })
+      return { ok: true }
+    },
     live2d: async body => {
       const result = await live2d.run(String(body.action ?? ''), body, {
         save: saveSettings,

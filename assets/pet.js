@@ -21,6 +21,7 @@ import { gateSpeechSamples } from './voice-gate.js'
 import { formatHistoryTime, messageHistoryText, pushBubbleHistory } from './bubble-history.js'
 import { LIVE2D_CANVAS, applyTextureFiltering, bufferResolution, dynamicResolutionEnabled, fullBufferSize, normalizeDpr, resolveBufferStep, steppedBufferSize } from './live2d-resolution.js'
 import { DEFAULT_OUTLINE_COLOR, DEFAULT_OUTLINE_WIDTH, OUTLINE_FRAGMENT_SHADER, OUTLINE_WIDTH_MAX, OUTLINE_WIDTH_MIN, normalizeOutlineStyle, outlineActive, outlineFitPadding, outlineLogicalWidth, parseHexColor } from './live2d-outline.js'
+import { beginMotionTransition, clearMotionTransition, createMotionTransition, stepMotionTransition } from './motion-transition.js'
 import { DEFAULT_PHYSICS, normalizeActionId, resolveActionSpec, resolveToggleValue } from './pet-actions.js'
 import { overlayPetBox } from './overlay-layout.js'
 import { copyTextToClipboard } from './clipboard.js'
@@ -116,9 +117,17 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       live2dNotice: '本内容使用了 Live2D Inc. 拥有版权的样本数据，样本数据的使用遵循 Live2D Inc. 规定的条款与条件。本内容由作者自行制作。',
       live2dWorking: '正在处理…', pickModelTitle: '选择包含 *.model3.json 的文件夹', pickCoreTitle: '选择包含 live2dcubismcore.min.js 的文件夹',
       sApi: '接口', apiNote: '在 DSH 对话里输入 /desktop-pet 文字，或让模型调用 pet_say 工具，桌宠就会用气泡说出来。',
-      tabLook: '外观', tabBubble: '气泡', tabSound: '声音', tabModel: '模型', tabVoice: '语音输入', tabApi: '接口',
+      tabLook: '外观', tabBubble: '气泡', tabSound: '声音', tabModel: '模型', tabActions: '动作', tabVoice: '语音输入', tabApi: '接口',
+      sActions: '动作预览', actionsNote: '点击按钮即可实时切换桌宠动作与表情进行预览。',
+      actionsReset: '恢复待机', actionsMotions: '动作文件', actionsPresets: '预设动作',
+      motionTransition: '动作过渡', motionTransitionNote: '开启后切换动作或表情时平滑过渡（约 0.25 秒），不再硬切。',
+      actionsNeedModel: '请先在「模型」页加载 Live2D 模型。', actionsEmpty: '当前模型没有检测到动作文件。',
       sPhysics: '物理', physSway: '拖拽滞后幅度 (°)', physStiffness: '回弹刚度', physDamping: '回弹阻尼',
       physBreath: '待机呼吸', physDrift: '待机摆动幅度', physGaze: '视线跟随', physHeadFollow: '头部跟随', physMouth: '张嘴幅度',
+      physWindEnabled: '风模拟', physWindEnabledNote: '向模型物理链（头发、丝带、裙摆等）施加持续微风与阵风。',
+      physWindStrength: '风力强度', physWindGust: '阵风起伏',
+      physWindDirection: '风向', physWindRight: '向右', physWindLeft: '向左',
+      physWindFrequency: '起伏频率',
       sVoiceInput: '语音输入（按住说话）', voiceEnabled: '按住她说话', voiceWake: '唤醒词', voiceWakeNote: '实验功能；留空关闭唤醒。', voiceCue: '开始听时说的话', voiceWakeIdle: '唤醒后等待时间 (ms)', voiceWakeIdleNote: '唤醒后，如果这段时间内没有听到可发送的内容，就退出倾听。', voiceWakeEnabled: '常听唤醒词（会一直占用麦克风）',
       voiceWakePinyin: '按拼音匹配唤醒词', voiceWakePinyinNote: '适用于两个及以上汉字，不区分普通话声调。例如「大飞鱼」也能唤醒「大肥鱼」，但可能增加误唤醒。',
       voiceWakeStandalone: '仅单独说唤醒词时唤醒', voiceWakeStandaloneNote: '先单独说唤醒词，等提示语说完（不播报时，等显示「在听…」）再说指令；可和拼音匹配一起开启。',
@@ -246,9 +255,17 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       live2dNotice: 'This content uses sample data owned and copyrighted by Live2D Inc. The sample data are utilized in accordance with terms and conditions set by Live2D Inc. This content itself is created at the author\'s sole discretion.',
       live2dWorking: 'Working…', pickModelTitle: 'Select the folder that contains *.model3.json', pickCoreTitle: 'Select the folder that contains live2dcubismcore.min.js',
       sApi: 'Interface', apiNote: 'Type /desktop-pet <text> in a DSH conversation, or let the model call the pet_say tool, and the pet shows it in a bubble.',
-      tabLook: 'Look', tabBubble: 'Bubble', tabSound: 'Sound', tabModel: 'Model', tabVoice: 'Speech', tabApi: 'API',
+      tabLook: 'Look', tabBubble: 'Bubble', tabSound: 'Sound', tabModel: 'Model', tabActions: 'Actions', tabVoice: 'Speech', tabApi: 'API',
+      sActions: 'Action preview', actionsNote: 'Click any button to preview the motion or expression on the pet.',
+      actionsReset: 'Reset to idle', actionsMotions: 'Motion clips', actionsPresets: 'Preset actions',
+      motionTransition: 'Smooth transitions', motionTransitionNote: 'Crossfade parameters (~0.25s) when switching motions or actions instead of snapping.',
+      actionsNeedModel: 'Load a Live2D model in the Model tab first.', actionsEmpty: 'No motion clips found for this model.',
       sPhysics: 'Physics', physSway: 'Drag lag (°)', physStiffness: 'Spring stiffness', physDamping: 'Spring damping',
       physBreath: 'Idle breathing', physDrift: 'Idle sway', physGaze: 'Gaze follow', physHeadFollow: 'Head follow', physMouth: 'Mouth openness',
+      physWindEnabled: 'Wind simulation', physWindEnabledNote: 'Apply a continuous breeze and gusts to the model physics chains (hair, ribbons, skirt).',
+      physWindStrength: 'Wind strength', physWindGust: 'Gust variation',
+      physWindDirection: 'Wind direction', physWindRight: 'Right', physWindLeft: 'Left',
+      physWindFrequency: 'Gust frequency',
       sVoiceInput: 'Speech input (hold to talk)', voiceEnabled: 'Hold the pet to talk', voiceWake: 'Wake word', voiceWakeNote: 'Experimental. Leave blank to turn off wake word detection.', voiceCue: 'Line when listening starts', voiceWakeIdle: 'Wait time after waking (ms)', voiceWakeIdleNote: 'Stop listening if there is nothing to send within this time after waking.', voiceWakeEnabled: 'Listen for the wake word (keeps the microphone open)',
       voiceWakePinyin: 'Match wake word by pinyin', voiceWakePinyinNote: 'For two or more Chinese characters. Matches Mandarin homophones without checking tones, which may cause false wakes.',
       voiceWakeStandalone: 'Only wake when the wake word is said on its own', voiceWakeStandaloneNote: 'Say the wake word on its own, then wait for the spoken cue to finish (or for “Listening…” if silent) before giving a command. Works with pinyin matching.',
@@ -348,7 +365,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
   // Pending `speech-start` notifications from the native host, keyed by clip id.
   let speechStartWaiters = new Map()
   let idCounter = 0
-  const live2d = { key: '', app: null, model: null, visible: null, box: null, error: '', gesture: false, parts: null, toggleForced: new Set(), listeningPoseIds: new Set(), activeExpression: null, outlineFilter: null }
+  const live2d = { key: '', app: null, model: null, visible: null, box: null, error: '', gesture: false, parts: null, toggleForced: new Set(), listeningPoseIds: new Set(), activeExpression: null, outlineFilter: null, transition: createMotionTransition(), physicsOutputIds: new Set(), physicsOutputMask: null }
   const activeProfile = () => state?.status?.live2d?.profile ?? null
   const activeProfileState = () => state?.status?.live2d?.profileState ?? {}
   const activePhysics = () => activeProfile()?.physics ?? DEFAULT_PHYSICS
@@ -515,6 +532,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     source.addEventListener('thinking', event => { if (settingsWindow || historyWindow) return; try { const data = JSON.parse(event.data); setThinking(data?.active === true, data?.permission === true) } catch {} })
     source.addEventListener('clear', () => { if (!overlayWindow) clearQueue() })
     source.addEventListener('effect', event => { if (overlayWindow) return; try { const data = JSON.parse(event.data); if (data.name === 'pop') clickEffect(); if (data.name === 'open-settings') togglePanel(true) } catch {} })
+    source.addEventListener('preview-action', event => { if (settingsWindow || historyWindow || overlayWindow) return; try { previewAction(JSON.parse(event.data)) } catch {} })
     source.addEventListener('overlay-bubble', event => {
       if (!overlayWindow) return
       try {
@@ -691,6 +709,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       try { fitLive2d() } catch (error) { fallbackLive2d(error) }
     }
     syncLive2dOutline()
+    if (cfg?.live2d?.motionTransition !== true) clearMotionTransition(live2d.transition)
     syncLive2dResolution()
     const info = state.status && state.status.live2d ? state.status.live2d : null
     const key = info && info.coreUrl && info.modelUrl ? `${info.coreUrl}|${info.modelUrl}` : ''
@@ -1020,6 +1039,9 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       live2d.app = null
       live2d.model = null
       live2d.outlineFilter = null
+      clearMotionTransition(live2d.transition)
+      live2d.physicsOutputIds.clear()
+      live2d.physicsOutputMask = null
     }
     // A new rig brings a different parameter set: forget both the active cues and the probes.
     // No closing clip here — the model that raised the hand is already gone.
@@ -1124,6 +1146,13 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       lastBody = now
       applyGaze(internal.coreModel)
       applyBody(internal.coreModel, dt)
+      if (cfg?.live2d?.motionTransition === true && live2d.transition.active) {
+        const values = internal.coreModel?.getModel?.()?.parameters?.values
+        if (values) {
+          stepMotionTransition(live2d.transition, values, dt, live2d.physicsOutputMask)
+          applyToggles(internal.coreModel)
+        }
+      }
     })
     // A finished click gesture leaves the rig on whatever pose its last keyframe wrote; put it back.
     internal.motionManager.on('motionFinish', () => restoreAfterGesture(internal))
@@ -1135,6 +1164,10 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     live2d.gesture = false
     live2d.parts = null
     live2d.outlineFilter = null
+    clearMotionTransition(live2d.transition)
+    const physicsOutputs = collectPhysicsOutputs(internal)
+    live2d.physicsOutputIds = physicsOutputs.ids
+    live2d.physicsOutputMask = physicsOutputs.mask
     live2d.toggleForced.clear()
     live2d.listeningPoseIds.clear()
     live2d.activeExpression = null
@@ -1522,15 +1555,70 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
 
   function findMotion(name) {
     const target = String(name ?? '').replace(/\\/g, '/').toLowerCase()
+    if (!target) return null
+    const targetBase = target.split('/').pop()
     const definitions = live2d.model?.internalModel?.motionManager?.definitions || {}
-    for (const [group, entries] of Object.entries(definitions)) {
-      const index = (entries || []).findIndex(entry => {
-        const file = String(entry?.File ?? '').replace(/\\/g, '/').toLowerCase()
-        return file.includes(target)
-      })
-      if (index >= 0) return { group, index }
+    // Prefer exact path match, then basename match, then substring fallback.
+    for (const matcher of [
+      file => file === target,
+      file => file.split('/').pop() === targetBase,
+      file => file.includes(target),
+    ]) {
+      for (const [group, entries] of Object.entries(definitions)) {
+        const index = (entries || []).findIndex(entry => matcher(String(entry?.File ?? '').replace(/\\/g, '/').toLowerCase()))
+        if (index >= 0) return { group, index }
+      }
     }
     return null
+  }
+
+  function findIdleMotion() {
+    const definitions = live2d.model?.internalModel?.motionManager?.definitions || {}
+    for (const [group, entries] of Object.entries(definitions)) {
+      if (/^idle$/i.test(group) && Array.isArray(entries) && entries.length > 0) return { group, index: 0 }
+    }
+    return null
+  }
+
+  function previewAction(payload) {
+    const model = live2d.model
+    if (!model || !window.PIXI?.live2d) return
+    const kind = String(payload?.kind ?? 'reset')
+    if (kind === 'reset') {
+      resetPose(model)
+      live2d.gesture = false
+      const idle = findIdleMotion()
+      if (idle) {
+        try { model.motion(idle.group, idle.index, window.PIXI.live2d.MotionPriority.IDLE) } catch {}
+      }
+      return
+    }
+    if (kind === 'motion') {
+      resetPose(model)
+      live2d.gesture = false
+      const found = findMotion(payload.file)
+      if (!found) return
+      const priority = payload.isIdle
+        ? window.PIXI.live2d.MotionPriority.IDLE
+        : window.PIXI.live2d.MotionPriority.FORCE
+      try {
+        model.motion(found.group, found.index, priority)
+      } catch (error) { report('warn', `preview motion failed: ${error.message}`) }
+      return
+    }
+    if (kind === 'action') {
+      const resolved = resolveActionSpec(activeProfile(), payload.id)
+      resetPose(model)
+      live2d.gesture = false
+      if (!resolved || resolved.id === 'neutral') {
+        const idle = findIdleMotion()
+        if (idle) {
+          try { model.motion(idle.group, idle.index, window.PIXI.live2d.MotionPriority.IDLE) } catch {}
+        }
+        return
+      }
+      applyActionSpec(resolved.spec, { layer: 'cue', holdMs: 60000 })
+    }
   }
 
   function playClip(name) {
@@ -1839,6 +1927,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     if (physicsSpec.breath && hasParameter(core, physicsSpec.breath)) {
       core.addParameterValueById(physicsSpec.breath, amount * 0.03 * Number(tuning.breath ?? 3.9) * Math.sin(sway.time * 1.5))
     }
+    updateWindPhysics(internal, tuning, sway.time)
     // Apply toggles before physics runs so physics-linked outfit parameters take effect immediately.
     applyToggles(core)
     // Listening pose comes from the active profile (`poses.listening`), skipped cleanly on generic models.
@@ -1877,13 +1966,83 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
   // Every new gesture therefore starts from the model's own defaults: stop the queue, put every
   // parameter back, then play. (Parameters are restored by id, so extra/missing ones in other models
   // are simply ignored.) `ids` narrows the reset to one pose, leaving a running motion alone.
-  function resetParameters(core, ids) {
+  /** Drive CubismPhysics' native wind vector directly (zero allocations per frame). */
+  function updateWindPhysics(internal, tuning, time) {
+    const options = internal?.physics?.getOption?.()
+    const wind = options?.wind
+    if (!wind) return
+    if (tuning?.windEnabled !== true) {
+      wind.x = 0
+      wind.y = 0
+      return
+    }
+    const strength = clamp(Number(tuning.windStrength ?? 0.35), 0, 1.5)
+    const gust = clamp(Number(tuning.windGust ?? 0.5), 0, 1)
+    if (strength <= 0) {
+      wind.x = 0
+      wind.y = 0
+      return
+    }
+    const freq = clamp(Number(tuning.windFrequency ?? 1), 0.2, 3)
+    const t = time * freq
+    const swell = 0.5 + 0.5 * Math.sin(t * 0.78 + 0.45 * Math.sin(t * 0.29))
+    const ripple = 0.5 + 0.5 * Math.sin(t * 1.85 + 1.1)
+    const shaped = swell * swell * (0.72 + 0.28 * ripple)
+    // gust=0 keeps a steady breeze (1.0); gust=1 creates intermittent gusts down to 0 so hair falls back.
+    const floor = (1 - gust) * (1 - gust)
+    const envelope = clamp(floor + (1 - floor) * shaped, 0, 1)
+    const dir = tuning?.windDirection === 'left' ? -1 : 1
+    wind.x = clamp(dir * strength * envelope, -1.8, 1.8)
+    wind.y = clamp(strength * envelope * gust * 0.16 * Math.sin(t * 1.25 + 0.3), -0.5, 0.5)
+  }
+
+  function collectPhysicsOutputs(internal) {
+    const ids = new Set()
+    const outputs = internal?.physics?._physicsRig?.outputs
+    if (Array.isArray(outputs)) {
+      for (const output of outputs) {
+        const id = output?.destination?.id
+        if (typeof id === 'string' && id) ids.add(id)
+      }
+    }
+    const params = internal?.coreModel?.getModel?.()?.parameters
+    let mask = null
+    if (params && ids.size > 0) {
+      mask = new Uint8Array(params.count)
+      for (let i = 0; i < params.count; i++) {
+        if (ids.has(params.ids[i])) mask[i] = 1
+      }
+    }
+    return { ids, mask }
+  }
+
+  function buildResetSkipIds() {
+    const skip = new Set(live2d.physicsOutputIds)
+    const spec = activePhysics()
+    if (spec.dragRoll) skip.add(spec.dragRoll)
+    if (spec.dragLean) skip.add(spec.dragLean)
+    if (spec.breath) skip.add(spec.breath)
+    for (const channel of spec.idleSway || []) {
+      if (channel?.id) skip.add(channel.id)
+    }
+    const gazeSpec = spec.gaze
+    if (gazeSpec) {
+      if (gazeSpec.headX) skip.add(gazeSpec.headX)
+      if (gazeSpec.headY) skip.add(gazeSpec.headY)
+      if (gazeSpec.eyeX) skip.add(gazeSpec.eyeX)
+      if (gazeSpec.eyeY) skip.add(gazeSpec.eyeY)
+    }
+    return skip
+  }
+
+  function resetParameters(core, ids, skipIds) {
     let parameters
     try { parameters = core?.getModel?.()?.parameters } catch { parameters = undefined }
     if (!core || !parameters) return
     for (let index = 0; index < parameters.count; index++) {
       const id = parameters.ids[index]
       if (ids && !ids.has(id)) continue
+      if (skipIds && skipIds.has(id)) continue
       try { core.setParameterValueById(id, parameters.defaultValues[index]) } catch {}
     }
   }
@@ -1895,14 +2054,22 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     live2d.listeningPoseIds.clear()
   }
 
+  function captureTransition(modelOrInternal) {
+    if (cfg?.live2d?.motionTransition !== true) return
+    const core = modelOrInternal?.coreModel ?? modelOrInternal?.internalModel?.coreModel
+    const values = core?.getModel?.()?.parameters?.values
+    if (values) beginMotionTransition(live2d.transition, values)
+  }
+
   function resetPose(model) {
     if (!model) return
+    captureTransition(model)
     const internal = model.internalModel
     try { internal?.motionManager?.stopAllMotions() } catch (error) { report('warn', `motion reset failed: ${error.message}`) }
     // A cue belongs to the line that wrote it: once the pose is reset, the face goes back too.
     clearMessageAction(true)
     clearBody(true)
-    resetParameters(internal?.coreModel)
+    resetParameters(internal?.coreModel, undefined, buildResetSkipIds())
   }
 
   // A gesture clip can end on a *swapped* pose: this rig's "切出来" clips fade the default hand out
@@ -1935,9 +2102,10 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
 
   function restoreAfterGesture(internal) {
     if (!live2d.gesture) return
+    captureTransition(internal)
     live2d.gesture = false
     if (activeProfile()?.reset?.restorePartOpacities !== false) restorePartOpacities(internal, live2d.parts)
-    resetParameters(internal?.coreModel)
+    resetParameters(internal?.coreModel, undefined, buildResetSkipIds())
   }
 
   function tapMotion() {
@@ -4653,9 +4821,20 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
   let panelTab = 'look'
   // The collapsible "思考中...." group keeps its state across panel re-renders, like the tab.
   let thinkingSettingsOpen = false
+  let selectedPreview = null
   let micMeter
   window.addEventListener('pagehide', () => micMeter?.stop())
-  const tabTitles = { look: 'tabLook', bubble: 'tabBubble', sound: 'tabSound', model: 'tabModel', voice: 'tabVoice', api: 'tabApi' }
+  const tabTitles = { look: 'tabLook', bubble: 'tabBubble', sound: 'tabSound', model: 'tabModel', actions: 'tabActions', voice: 'tabVoice', api: 'tabApi' }
+  const ACTION_LABELS_ZH = {
+    neutral: '默认', happy: '开心', sad: '难过', angry: '生气', surprised: '惊讶',
+    fearful: '害怕', disgusted: '嫌弃', shy: '害羞', idea: '灵光一闪', proud: '得意',
+    grievance: '委屈', thinking: '思考', love: '喜欢', greet: '打招呼', sleepy: '困倦',
+  }
+  const ACTION_LABELS_EN = {
+    neutral: 'Neutral', happy: 'Happy', sad: 'Sad', angry: 'Angry', surprised: 'Surprised',
+    fearful: 'Fearful', disgusted: 'Disgusted', shy: 'Shy', idea: 'Idea', proud: 'Proud',
+    grievance: 'Pout', thinking: 'Thinking', love: 'Love', greet: 'Greet', sleepy: 'Sleepy',
+  }
 
   // The panel is swapped in only once built, so a throw mid-build would leave it
   // blank (or frozen) with no trace: keep the last good render and log instead.
@@ -5020,6 +5199,87 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     push(row(t('physGaze'), range(physics.gaze ?? 0.4, 0, 6, 0.1, value => save({ physics: { gaze: value } }))))
     push(row(t('physHeadFollow'), range(physics.headFollow ?? 4.4, 0, 6, 0.1, value => save({ physics: { headFollow: value } }))))
     push(row(t('physMouth'), range(physics.mouthAmp ?? 0.65, 0, 1, 0.05, value => save({ physics: { mouthAmp: value } }))))
+    const windOn = physics.windEnabled === true
+    const windBox = checkbox(windOn, value => save({ physics: { windEnabled: value } }))
+    windBox.checked = windOn
+    push(row(t('physWindEnabled'), windBox, t('physWindEnabledNote')))
+    push(el('fieldset', { class: 'collapse-body', disabled: !windOn }, [
+      row(t('physWindDirection'), select([
+        { value: 'right', label: t('physWindRight') },
+        { value: 'left', label: t('physWindLeft') },
+      ], physics.windDirection === 'left' ? 'left' : 'right', value => save({ physics: { windDirection: value } }))),
+      row(t('physWindStrength'), range(physics.windStrength ?? 0.35, 0, 1.5, 0.05, value => save({ physics: { windStrength: value } }))),
+      row(t('physWindGust'), range(physics.windGust ?? 0.5, 0, 1, 0.05, value => save({ physics: { windGust: value } }))),
+      row(t('physWindFrequency'), range(physics.windFrequency ?? 1, 0.2, 3, 0.1, value => save({ physics: { windFrequency: value } }))),
+    ]))
+
+    // Actions preview page
+    section('actions', t('sActions'))
+    if (!info.model) {
+      push(el('div', { class: 'note', text: t('actionsNeedModel') }))
+    } else {
+      const actionButtons = []
+      const isSelected = (kind, key) => selectedPreview && selectedPreview.kind === kind && selectedPreview.key === key
+      const triggerPreview = (payload, key) => {
+        selectedPreview = payload.kind === 'reset' ? null : { kind: payload.kind, key }
+        for (const entry of actionButtons) {
+          const active = isSelected(entry.kind, entry.key)
+          entry.node.classList.toggle('active', active)
+          entry.node.setAttribute('aria-pressed', String(active))
+        }
+        api('preview-action', payload).catch(() => {})
+      }
+      push(el('div', { class: 'action-head' }, [
+        el('div', { class: 'note', style: 'margin:0', text: t('actionsNote') }),
+        el('button', { type: 'button', text: t('actionsReset'), onclick: () => triggerPreview({ kind: 'reset' }, '') }),
+      ]))
+      const transitionBox = checkbox(l2d.motionTransition === true, value => save({ live2d: { motionTransition: value } }))
+      transitionBox.checked = l2d.motionTransition === true
+      push(row(t('motionTransition'), transitionBox, t('motionTransitionNote')))
+      const motions = Array.isArray(info.motions) ? info.motions : []
+      push(el('h3', { text: t('actionsMotions') }))
+      if (motions.length === 0) {
+        push(el('div', { class: 'note', text: t('actionsEmpty') }))
+      } else {
+        const motionGrid = el('div', { class: 'action-grid' })
+        for (const motion of motions) {
+          const active = isSelected('motion', motion.file)
+          const btn = el('button', {
+            type: 'button',
+            class: active ? 'action-btn active' : 'action-btn',
+            text: motion.name,
+            title: motion.file,
+            onclick: () => triggerPreview({ kind: 'motion', file: motion.file, isIdle: motion.isIdle === true }, motion.file),
+          })
+          btn.setAttribute('aria-pressed', String(active))
+          actionButtons.push({ kind: 'motion', key: motion.file, node: btn })
+          motionGrid.appendChild(btn)
+        }
+        push(motionGrid)
+      }
+      const actionMap = profileInfo?.actions && typeof profileInfo.actions === 'object' ? profileInfo.actions : {}
+      const actionIds = Object.keys(actionMap)
+      if (actionIds.length > 0) {
+        const isEn = (cfg.language || 'zh') === 'en'
+        const labels = isEn ? ACTION_LABELS_EN : ACTION_LABELS_ZH
+        push(el('h3', { text: t('actionsPresets') }))
+        const presetGrid = el('div', { class: 'action-grid' })
+        for (const id of actionIds) {
+          const active = isSelected('action', id)
+          const btn = el('button', {
+            type: 'button',
+            class: active ? 'action-btn active' : 'action-btn',
+            text: labels[id] || id,
+            title: id,
+            onclick: () => triggerPreview({ kind: 'action', id }, id),
+          })
+          btn.setAttribute('aria-pressed', String(active))
+          actionButtons.push({ kind: 'action', key: id, node: btn })
+          presetGrid.appendChild(btn)
+        }
+        push(presetGrid)
+      }
+    }
 
     // Speech input
     section('voice', t('sVoiceInput'))

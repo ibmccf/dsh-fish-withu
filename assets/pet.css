@@ -431,6 +431,56 @@ fieldset.collapse-body:disabled { opacity: 0.55; }
   flex: 0 0 94px;
   max-width: 94px;
 }
+.action-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.action-head button {
+  flex: 0 0 auto;
+  padding: 5px 10px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--surface-soft);
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.action-head button:hover { border-color: var(--accent); }
+.action-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(84px, 1fr));
+  gap: 6px;
+  margin: 6px 0 12px;
+}
+.action-btn {
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-soft);
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.25;
+  text-align: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.action-btn:hover { border-color: var(--accent); }
+.action-btn.active,
+.action-btn[aria-pressed="true"] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+  font-weight: 600;
+}
+.action-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .row select, .row input[type="number"], .row input[type="text"], .row input[type="password"] {
   padding: 4px 6px;
   border: 1px solid var(--line);
