@@ -20,6 +20,7 @@ import { cancelOnClickEnabled, voiceCancelTarget } from './voice-cancel.js'
 import { gateSpeechSamples } from './voice-gate.js'
 import { formatHistoryTime, messageHistoryText, pushBubbleHistory } from './bubble-history.js'
 import { LIVE2D_CANVAS, applyTextureFiltering, bufferResolution, dynamicResolutionEnabled, fullBufferSize, normalizeDpr, resolveBufferStep, steppedBufferSize } from './live2d-resolution.js'
+import { DEFAULT_OUTLINE_COLOR, DEFAULT_OUTLINE_WIDTH, OUTLINE_FRAGMENT_SHADER, OUTLINE_WIDTH_MAX, OUTLINE_WIDTH_MIN, normalizeOutlineStyle, outlineActive, outlineFitPadding, outlineLogicalWidth, parseHexColor } from './live2d-outline.js'
 import { DEFAULT_PHYSICS, normalizeActionId, resolveActionSpec, resolveToggleValue } from './pet-actions.js'
 import { overlayPetBox } from './overlay-layout.js'
 import { copyTextToClipboard } from './clipboard.js'
@@ -100,6 +101,9 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       live2dScale: '模型缩放', live2dOffsetY: '垂直偏移',
       touchMask: '触控区域裁切', touchMaskNote: '只在桌宠轮廓内拦截触控。',
       dynamicResolution: '动态分辨率', dynamicResolutionNote: '按显示大小调整画布缓冲：缩小时降低渲染分辨率、放大时恢复清晰。',
+      live2dOutlineEnabled: '纯色描边', live2dOutlineEnabledNote: '为模型外轮廓叠加纯色描边，不影响原模型文件。',
+      live2dOutlineWidth: '描边粗细 (px)',
+      live2dOutlineColor: '描边颜色',
       autoActionFromEmotion: '按语气自动联动表情', autoActionFromEmotionNote: '关闭时语气（emotion）与动作（action）完全分开；开启后只传 emotion 未传 action 时也会触发同名动作。',
       live2dProfile: '动作配置', live2dProfileGeneric: '通用兜底（{n} 个内置动作）', live2dProfileLoaded: '{name}（{n} 个标准动作）',
       live2dProfilePath: '配置文件路径（可选）', live2dProfilePathNote: '留空自动查找模型旁 *.pet.json / pet-profile.json 或内置配置。',
@@ -227,6 +231,9 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       live2dScale: 'Model scale', live2dOffsetY: 'Vertical offset',
       touchMask: 'Clip to her silhouette', touchMaskNote: 'Only the visible pet silhouette intercepts pointer input.',
       dynamicResolution: 'Dynamic resolution', dynamicResolutionNote: 'Match the drawing buffer to the displayed size: lower resolution when shrunk, full sharpness when grown back.',
+      live2dOutlineEnabled: 'Solid outline', live2dOutlineEnabledNote: 'Draw a solid-colour silhouette outline around the model without modifying model files.',
+      live2dOutlineWidth: 'Outline width (px)',
+      live2dOutlineColor: 'Outline colour',
       autoActionFromEmotion: 'Link action from tone', autoActionFromEmotionNote: 'When off, voice tone (`emotion`) and Live2D `action` stay separate; when on, omitting `action` triggers the matching tone action.',
       live2dProfile: 'Action profile', live2dProfileGeneric: 'Generic fallback ({n} built-in actions)', live2dProfileLoaded: '{name} ({n} standard actions)',
       live2dProfilePath: 'Profile path (optional)', live2dProfilePathNote: 'Leave blank to auto-load *.pet.json / pet-profile.json next to the model or a built-in profile.',
@@ -341,7 +348,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
   // Pending `speech-start` notifications from the native host, keyed by clip id.
   let speechStartWaiters = new Map()
   let idCounter = 0
-  const live2d = { key: '', app: null, model: null, visible: null, box: null, error: '', gesture: false, parts: null, toggleForced: new Set(), listeningPoseIds: new Set(), activeExpression: null }
+  const live2d = { key: '', app: null, model: null, visible: null, box: null, error: '', gesture: false, parts: null, toggleForced: new Set(), listeningPoseIds: new Set(), activeExpression: null, outlineFilter: null }
   const activeProfile = () => state?.status?.live2d?.profile ?? null
   const activeProfileState = () => state?.status?.live2d?.profileState ?? {}
   const activePhysics = () => activeProfile()?.physics ?? DEFAULT_PHYSICS
@@ -679,10 +686,11 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     // The experimental wake word follows the setting: it starts and stops with the phrase.
     try { syncWake() } catch (error) { report('warn', `wake: ${error && error.message || error}`) }
     if (before && before.language !== cfg.language && panelOpen) renderPanel()
-    if (live2d.app && (!before || before.scale !== cfg.scale || before.live2d?.scale !== cfg.live2d?.scale || before.live2d?.offsetY !== cfg.live2d?.offsetY || lastFitBox !== boxSize())) {
+    if (live2d.app && (!before || before.scale !== cfg.scale || before.live2d?.scale !== cfg.live2d?.scale || before.live2d?.offsetY !== cfg.live2d?.offsetY || before.live2d?.outlineEnabled !== cfg.live2d?.outlineEnabled || before.live2d?.outlineWidth !== cfg.live2d?.outlineWidth || lastFitBox !== boxSize())) {
       lastFitBox = boxSize()
       try { fitLive2d() } catch (error) { fallbackLive2d(error) }
     }
+    syncLive2dOutline()
     syncLive2dResolution()
     const info = state.status && state.status.live2d ? state.status.live2d : null
     const key = info && info.coreUrl && info.modelUrl ? `${info.coreUrl}|${info.modelUrl}` : ''
@@ -1011,6 +1019,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       try { live2d.app.destroy(false, { children: true }) } catch {}
       live2d.app = null
       live2d.model = null
+      live2d.outlineFilter = null
     }
     // A new rig brings a different parameter set: forget both the active cues and the probes.
     // No closing clip here — the model that raised the hand is already gone.
@@ -1125,6 +1134,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     live2d.error = ''
     live2d.gesture = false
     live2d.parts = null
+    live2d.outlineFilter = null
     live2d.toggleForced.clear()
     live2d.listeningPoseIds.clear()
     live2d.activeExpression = null
@@ -1267,12 +1277,15 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     const saved = {
       x: model.x, y: model.y, sx: model.scale.x, sy: model.scale.y,
       ax: model.anchor.x, ay: model.anchor.y, rt: model.rotation,
+      filters: model.filters, filterArea: model.filterArea,
     }
     let texture = null
     try {
       const stage = new PIXI.Container()
       if (parent) parent.removeChild(model)
       stage.addChild(model)
+      model.filters = null
+      model.filterArea = null
       model.anchor.set(0, 0)
       model.rotation = 0
       model.position.set(0, 0)
@@ -1314,7 +1327,33 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       model.rotation = saved.rt
       model.scale.set(saved.sx, saved.sy)
       model.position.set(saved.x, saved.y)
+      model.filters = saved.filters
+      model.filterArea = saved.filterArea
     }
+  }
+
+  function syncLive2dOutline() {
+    const model = live2d.model
+    const app = live2d.app
+    if (!model || !app || !window.PIXI?.Filter) return
+    const style = normalizeOutlineStyle(cfg?.live2d)
+    if (!outlineActive(style)) {
+      model.filters = null
+      model.filterArea = null
+      return
+    }
+    if (!live2d.outlineFilter) {
+      live2d.outlineFilter = new window.PIXI.Filter(undefined, OUTLINE_FRAGMENT_SHADER, {
+        uColor: style.rgb.slice(),
+        uThickness: 0,
+      })
+    }
+    const logical = outlineLogicalWidth(style.width, boxSize(), CANVAS)
+    live2d.outlineFilter.uniforms.uColor = style.rgb.slice()
+    live2d.outlineFilter.uniforms.uThickness = logical
+    live2d.outlineFilter.padding = Math.ceil(logical) + 2
+    model.filterArea = app.screen
+    model.filters = [live2d.outlineFilter]
   }
 
   function fitLive2d() {
@@ -1333,11 +1372,14 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       }
     }
     const bounds = live2d.visible
-    const k = Math.min((box * 0.98) / bounds.width, (box * 0.98) / bounds.height) * fill * extra
+    const outlinePad = outlineFitPadding(normalizeOutlineStyle(cfg?.live2d), boxSize(), box)
+    const pad = Math.max(box * 0.01, outlinePad)
+    const avail = Math.max(1, box - pad * 2)
+    const k = Math.min(avail / bounds.width, avail / bounds.height) * fill * extra
     model.anchor.set(0, 0)
     model.scale.set(k)
     model.x = box / 2 - (bounds.x + bounds.width / 2) * k
-    model.y = box * 0.99 - (bounds.y + bounds.height) * k + offset * box
+    model.y = box - pad - (bounds.y + bounds.height) * k + offset * box
     const left = model.x + bounds.x * k
     const top = model.y + bounds.y * k
     const width = bounds.width * k
@@ -1345,6 +1387,7 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     // Canvas units -> CSS pixels of the current pet box, for hit testing.
     const scale = boxSize() / CANVAS
     live2d.box = { left: left * scale, top: top * scale, width: width * scale, height: height * scale }
+    syncLive2dOutline()
     if (thinkingActive) placeThinking()
     lastHit = ''
     syncLayout()
@@ -2039,8 +2082,14 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
   /** Place one in-window bubble from its settings anchor over the measured model box. */
   function placeInWindowBubble(kind) {
     const node = kind === 'voice' ? els.voiceBubble : els.bubble
-    if (!node || node.classList.contains('hidden') || !node.offsetWidth) return
+    if (!node || node.classList.contains('hidden')) return
     node.classList.add('in-window')
+    // Measure at the origin so `fit-content` sees the full window width while typing grows the line.
+    node.style.left = '0px'
+    node.style.top = '0px'
+    const width = node.offsetWidth
+    const height = node.offsetHeight
+    if (!width) return
     const rect = els.wrap.getBoundingClientRect()
     const modelBox = live2d.box
       ? { left: rect.left + live2d.box.left, top: rect.top + live2d.box.top, width: live2d.box.width, height: live2d.box.height }
@@ -2052,11 +2101,12 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
       anchor,
       offsetX: Number(place.offsetX) || 0,
       offsetY: (Number(place.offsetY) || 0) + (kind === 'speech' ? -4 : 0),
-      width: node.offsetWidth,
-      height: node.offsetHeight,
+      width,
+      height,
     })
-    node.style.left = `${placed.left}px`
-    node.style.top = `${clampBubbleTop(placed.top, node.offsetHeight, window.innerHeight)}px`
+    const left = clamp(placed.left, 0, Math.max(0, window.innerWidth - width))
+    node.style.left = `${left}px`
+    node.style.top = `${clampBubbleTop(placed.top, height, window.innerHeight)}px`
     node.style.transform = 'none'
   }
 
@@ -4523,6 +4573,24 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     return el('input', { type: 'text', value: value || '', placeholder: placeholder || '', onchange: event => onChange(event.target.value.trim()) })
   }
 
+  function colorField(value, onChange, fallback = DEFAULT_OUTLINE_COLOR) {
+    const initial = parseHexColor(value, fallback).hex
+    const picker = el('input', { type: 'color', value: initial })
+    const text = el('input', { type: 'text', value: initial, placeholder: fallback })
+    picker.addEventListener('change', () => {
+      const next = parseHexColor(picker.value, fallback).hex
+      text.value = next
+      onChange(next)
+    })
+    text.addEventListener('change', () => {
+      const next = parseHexColor(text.value, fallback).hex
+      picker.value = next
+      text.value = next
+      onChange(next)
+    })
+    return el('span', { class: 'color-control' }, [picker, text])
+  }
+
   function select(options, value, onChange) {
     const node = el('select', { onchange: event => onChange(event.target.value) })
     for (const option of options) {
@@ -4881,6 +4949,17 @@ import { BUBBLE_HEADROOM_FRACTION, bubbleHeadroom, clampBubbleTop, inWindowBubbl
     const dynamicBox = checkbox(l2d.dynamicResolution !== false, value => save({ live2d: { dynamicResolution: value } }))
     dynamicBox.checked = l2d.dynamicResolution !== false
     push(row(t('dynamicResolution'), dynamicBox, t('dynamicResolutionNote')))
+    const outlineStyle = normalizeOutlineStyle(l2d)
+    const outlineBox = checkbox(outlineStyle.enabled, value => save({ live2d: { outlineEnabled: value } }))
+    outlineBox.checked = outlineStyle.enabled
+    push(row(t('live2dOutlineEnabled'), outlineBox, t('live2dOutlineEnabledNote')))
+    const outlineWidthRow = range(outlineStyle.width ?? DEFAULT_OUTLINE_WIDTH, OUTLINE_WIDTH_MIN, OUTLINE_WIDTH_MAX, 0.5, value => save({ live2d: { outlineWidth: value } }))
+    const outlineColorRow = colorField(outlineStyle.color, value => save({ live2d: { outlineColor: value } }), DEFAULT_OUTLINE_COLOR)
+    const outlineFields = el('fieldset', { class: 'collapse-body', disabled: !outlineStyle.enabled }, [
+      row(t('live2dOutlineWidth'), outlineWidthRow),
+      row(t('live2dOutlineColor'), outlineColorRow),
+    ])
+    push(outlineFields)
     const autoActionBox = checkbox(l2d.autoActionFromEmotion === true, value => save({ live2d: { autoActionFromEmotion: value } }))
     autoActionBox.checked = l2d.autoActionFromEmotion === true
     push(row(t('autoActionFromEmotion'), autoActionBox, t('autoActionFromEmotionNote')))

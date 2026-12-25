@@ -2826,17 +2826,20 @@ var __async = (__this, __arguments, generator) => {
     calcClippedDrawTotalBounds(model, clippingContext) {
       let clippedDrawTotalMinX = Number.MAX_VALUE;
       let clippedDrawTotalMinY = Number.MAX_VALUE;
-      let clippedDrawTotalMaxX = Number.MIN_VALUE;
-      let clippedDrawTotalMaxY = Number.MIN_VALUE;
+      let clippedDrawTotalMaxX = -Number.MAX_VALUE;
+      let clippedDrawTotalMaxY = -Number.MAX_VALUE;
       const clippedDrawCount = clippingContext._clippedDrawableIndexList.length;
       for (let clippedDrawableIndex = 0; clippedDrawableIndex < clippedDrawCount; clippedDrawableIndex++) {
         const drawableIndex = clippingContext._clippedDrawableIndexList[clippedDrawableIndex];
+        if (!model.getDrawableDynamicFlagIsVisible(drawableIndex)) {
+          continue;
+        }
         const drawableVertexCount = model.getDrawableVertexCount(drawableIndex);
         const drawableVertexes = model.getDrawableVertices(drawableIndex);
         let minX = Number.MAX_VALUE;
         let minY = Number.MAX_VALUE;
-        let maxX = Number.MIN_VALUE;
-        let maxY = Number.MIN_VALUE;
+        let maxX = -Number.MAX_VALUE;
+        let maxY = -Number.MAX_VALUE;
         const loop = drawableVertexCount * Constant.vertexStep;
         for (let pi = Constant.vertexOffset; pi < loop; pi += Constant.vertexStep) {
           const x = drawableVertexes[pi];
@@ -2869,21 +2872,21 @@ var __async = (__this, __arguments, generator) => {
         if (maxY > clippedDrawTotalMaxY) {
           clippedDrawTotalMaxY = maxY;
         }
-        if (clippedDrawTotalMinX == Number.MAX_VALUE) {
-          clippingContext._allClippedDrawRect.x = 0;
-          clippingContext._allClippedDrawRect.y = 0;
-          clippingContext._allClippedDrawRect.width = 0;
-          clippingContext._allClippedDrawRect.height = 0;
-          clippingContext._isUsing = false;
-        } else {
-          clippingContext._isUsing = true;
-          const w = clippedDrawTotalMaxX - clippedDrawTotalMinX;
-          const h = clippedDrawTotalMaxY - clippedDrawTotalMinY;
-          clippingContext._allClippedDrawRect.x = clippedDrawTotalMinX;
-          clippingContext._allClippedDrawRect.y = clippedDrawTotalMinY;
-          clippingContext._allClippedDrawRect.width = w;
-          clippingContext._allClippedDrawRect.height = h;
-        }
+      }
+      if (clippedDrawTotalMinX == Number.MAX_VALUE || clippedDrawTotalMaxX <= clippedDrawTotalMinX || clippedDrawTotalMaxY <= clippedDrawTotalMinY) {
+        clippingContext._allClippedDrawRect.x = 0;
+        clippingContext._allClippedDrawRect.y = 0;
+        clippingContext._allClippedDrawRect.width = 0;
+        clippingContext._allClippedDrawRect.height = 0;
+        clippingContext._isUsing = false;
+      } else {
+        clippingContext._isUsing = true;
+        const w = clippedDrawTotalMaxX - clippedDrawTotalMinX;
+        const h = clippedDrawTotalMaxY - clippedDrawTotalMinY;
+        clippingContext._allClippedDrawRect.x = clippedDrawTotalMinX;
+        clippingContext._allClippedDrawRect.y = clippedDrawTotalMinY;
+        clippingContext._allClippedDrawRect.width = w;
+        clippingContext._allClippedDrawRect.height = h;
       }
     }
     constructor() {
@@ -2978,6 +2981,9 @@ var __async = (__this, __arguments, generator) => {
         for (let clipIndex = 0; clipIndex < this._clippingContextListForMask.length; clipIndex++) {
           const clipContext = this._clippingContextListForMask[clipIndex];
           const allClipedDrawRect = clipContext._allClippedDrawRect;
+          if (!clipContext._isUsing || !(allClipedDrawRect.width > 0) || !(allClipedDrawRect.height > 0)) {
+            continue;
+          }
           const layoutBoundsOnTex01 = clipContext._layoutBounds;
           const MARGIN = 0.05;
           this._tmpBoundsOnModel.setRect(allClipedDrawRect);
@@ -3053,12 +3059,22 @@ var __async = (__this, __arguments, generator) => {
       div = ~~div;
       mod = ~~mod;
       let curClipIndex = 0;
+      const nextUsingClip = () => {
+        while (curClipIndex < this._clippingContextListForMask.length) {
+          const cc = this._clippingContextListForMask[curClipIndex++];
+          if (cc._isUsing) {
+            return cc;
+          }
+        }
+        return null;
+      };
       for (let channelNo = 0; channelNo < ColorChannelCount; channelNo++) {
         const layoutCount = div + (channelNo < mod ? 1 : 0);
         if (layoutCount == 0)
           ;
         else if (layoutCount == 1) {
-          const clipContext = this._clippingContextListForMask[curClipIndex++];
+          const clipContext = nextUsingClip();
+          if (!clipContext) break;
           clipContext._layoutChannelNo = channelNo;
           clipContext._layoutBounds.x = 0;
           clipContext._layoutBounds.y = 0;
@@ -3068,7 +3084,8 @@ var __async = (__this, __arguments, generator) => {
           for (let i = 0; i < layoutCount; i++) {
             let xpos = i % 2;
             xpos = ~~xpos;
-            const cc = this._clippingContextListForMask[curClipIndex++];
+            const cc = nextUsingClip();
+            if (!cc) break;
             cc._layoutChannelNo = channelNo;
             cc._layoutBounds.x = xpos * 0.5;
             cc._layoutBounds.y = 0;
@@ -3081,7 +3098,8 @@ var __async = (__this, __arguments, generator) => {
             let ypos = i / 2;
             xpos = ~~xpos;
             ypos = ~~ypos;
-            const cc = this._clippingContextListForMask[curClipIndex++];
+            const cc = nextUsingClip();
+            if (!cc) break;
             cc._layoutChannelNo = channelNo;
             cc._layoutBounds.x = xpos * 0.5;
             cc._layoutBounds.y = ypos * 0.5;
@@ -3094,7 +3112,8 @@ var __async = (__this, __arguments, generator) => {
             let ypos = i / 3;
             xpos = ~~xpos;
             ypos = ~~ypos;
-            const cc = this._clippingContextListForMask[curClipIndex++];
+            const cc = nextUsingClip();
+            if (!cc) break;
             cc._layoutChannelNo = channelNo;
             cc._layoutBounds.x = xpos / 3;
             cc._layoutBounds.y = ypos / 3;
@@ -3107,12 +3126,26 @@ var __async = (__this, __arguments, generator) => {
             let ypos = i / 4;
             xpos = ~~xpos;
             ypos = ~~ypos;
-            const cc = this._clippingContextListForMask[curClipIndex++];
+            const cc = nextUsingClip();
+            if (!cc) break;
             cc._layoutChannelNo = channelNo;
             cc._layoutBounds.x = xpos / 4;
             cc._layoutBounds.y = ypos / 4;
             cc._layoutBounds.width = 1 / 4;
             cc._layoutBounds.height = 1 / 4;
+          }
+        } else if (exports2.CubismConfig.supportMoreMaskDivisions && layoutCount > 16) {
+          const side = Math.ceil(Math.sqrt(layoutCount));
+          for (let i = 0; i < layoutCount; i++) {
+            const xpos = i % side;
+            const ypos = Math.floor(i / side);
+            const cc = nextUsingClip();
+            if (!cc) break;
+            cc._layoutChannelNo = channelNo;
+            cc._layoutBounds.x = xpos / side;
+            cc._layoutBounds.y = ypos / side;
+            cc._layoutBounds.width = 1 / side;
+            cc._layoutBounds.height = 1 / side;
           }
         } else {
           CubismLogError("not supported mask count : {0}", layoutCount);

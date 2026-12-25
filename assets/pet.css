@@ -170,7 +170,7 @@ body.talking .pet-mouth-open { opacity: 1; animation: pet-talk 170ms ease-in-out
   top: 0;
   transform: none;
 }
-#voice-bubble.in-window {
+#bubble-card.in-window, #voice-bubble.in-window {
   max-width: 92%;
   max-height: 88%;
 }
@@ -411,6 +411,25 @@ fieldset.collapse-body:disabled { opacity: 0.55; }
 .row input[type="number"], .row input[type="text"], .row input[type="password"] {
   flex: 0 0 128px;
   max-width: 128px;
+}
+.color-control {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+.color-control input[type="color"] {
+  width: 28px;
+  height: 26px;
+  padding: 2px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface-soft);
+  cursor: pointer;
+}
+.color-control input[type="text"] {
+  flex: 0 0 94px;
+  max-width: 94px;
 }
 .row select, .row input[type="number"], .row input[type="text"], .row input[type="password"] {
   padding: 4px 6px;
